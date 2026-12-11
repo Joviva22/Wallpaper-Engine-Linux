@@ -10,7 +10,7 @@ import threading
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GdkPixbuf, GLib, Gdk
+from gi.repository import Gtk, GdkPixbuf, GLib, Gdk, Pango
 
 from .config import (
     atomic_write_json, load_json, CONF_DIR, CURRENT_FILE, DEFAULT_ID, monitor_changes,
@@ -374,6 +374,9 @@ class PickerWindow(Gtk.Window):
         title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.detail_title = Gtk.Label(xalign=0)
         self.detail_title.set_line_wrap(True)
+        self.detail_title.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        # Sin esto GTK3 pide el ancho del texto en una línea y el panel se sale de la ventana
+        self.detail_title.set_max_width_chars(1)
         self.detail_title.get_style_context().add_class("wpe-detail-title")
         title_row.pack_start(self.detail_title, True, True, 0)
         self.detail_heart = Gtk.ToggleButton()
@@ -1112,10 +1115,14 @@ class PickerWindow(Gtk.Window):
             ("Anadido", self._format_date(item.get("mtime"))),
         ]
         for i, (label, value) in enumerate(rows):
-            l1 = Gtk.Label(label=label, xalign=0)
+            l1 = Gtk.Label(label=label, xalign=0, yalign=0)
             l1.get_style_context().add_class("dim-label")
             l2 = Gtk.Label(label=value, xalign=0)
             l2.set_line_wrap(True)
+            l2.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            # Ancho natural mínimo: que se parta en líneas dentro del panel en vez de ensancharlo
+            l2.set_max_width_chars(1)
+            l2.set_hexpand(True)
             self.detail_info_grid.attach(l1, 0, i, 1, 1)
             self.detail_info_grid.attach(l2, 1, i, 1, 1)
         self.detail_info_grid.show_all()
