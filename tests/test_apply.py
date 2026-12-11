@@ -124,6 +124,17 @@ class ArgsTest(Base):
         self.assertEqual(apply.audio_args("b"), ["--silent"])
 
 
+class PresetTest(Base):
+    def test_preset_loads_parent_with_overrides(self):
+        for wid, data in (("456", {"type": "scene"}),
+                          ("123", {"dependency": "456", "preset": {"rate": 100, "skip": None}})):
+            config.atomic_write_json(os.path.join(config.WORKSHOP_DIR, wid, "project.json"), data)
+        cmd = apply.engine_command("eDP-1", "123")
+        self.assertEqual(cmd[cmd.index("--bg") + 1], os.path.join(config.WORKSHOP_DIR, "456"))
+        self.assertIn("rate=100", cmd)
+        self.assertFalse(any(a.startswith("skip=") for a in cmd))
+
+
 class EngineEnvTest(Base):
     def make_project(self, wid, kind):
         os.makedirs(os.path.join(config.WORKSHOP_DIR, wid), exist_ok=True)

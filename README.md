@@ -220,6 +220,18 @@ su HTML y JavaScript y permite revocarlo desde el menú de acciones en lote.
 El motor puede ejecutar CEF sin sandbox; utiliza fondos de confianza.
 La rotación y la selección aleatoria excluyen los fondos web incluso cuando están permitidos.
 
+### Pausa con pantalla completa
+
+En KDE Plasma (Wayland) el motor no detecta por sí mismo las ventanas a pantalla completa,
+así que el fondo seguía animándose debajo de los juegos. `wallpaperengine-fullscreen-pause`
+lo resuelve: carga un pequeño script de KWin que avisa por D-Bus de qué pantallas tienen una
+ventana a pantalla completa (no minimizada y en el escritorio virtual actual) y congela solo
+el fondo de esas pantallas, con la última imagen fija y sin consumir CPU ni GPU. Al salir de
+pantalla completa, el fondo sigue donde estaba.
+
+Se inicia con el autostart. Para lanzarlo a mano: `wallpaperengine-fullscreen-pause &`.
+Para desactivarlo, añade `"pause_on_fullscreen": false` a `~/.config/wallpaperengine-picker/config.json`.
+
 ## Compatibilidad y reparaciones
 
 La aplicación registra los arranques fallidos y las terminaciones inesperadas del motor.

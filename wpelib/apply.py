@@ -76,10 +76,30 @@ def audio_args(screen):
     return ["--silent"]
 
 
-def property_args(wid):
-    props = config.load_properties().get(wid)
+def preset_base(wid):
+    """(id real a cargar, propiedades del preset). El motor no abre un preset
+    (project.json sin `type`, solo `dependency` + `preset`): se carga el wallpaper del
+    que depende y los valores del preset se pasan como propiedades."""
+    overrides = {}
+    seen = {wid}
+    current = wid
+    while True:
+        data = load_json(os.path.join(config.WORKSHOP_DIR, current, "project.json"), {})
+        dep = data.get("dependency") if isinstance(data, dict) else None
+        dep = str(dep).strip() if isinstance(dep, (str, int)) and not isinstance(dep, bool) else ""
+        if not dep.isdigit() or dep in seen or data.get("type"):
+            break
+        if isinstance(data.get("preset"), dict):
+            overrides = {**data["preset"], **overrides}
+        seen.add(dep)
+        current = dep
+    return current, {k: v for k, v in overrides.items() if v is not None}
+
+
+def property_args(wid, base=None):
+    props = {**(base or {}), **(config.load_properties().get(wid) or {})}
     args = []
-    if isinstance(props, dict):
+    if props:
         for key, value in props.items():
             text = value if isinstance(value, str) else json.dumps(value)
             args += ["--set-property", f"{key}={text}"]
@@ -158,11 +178,12 @@ def engine_env(wid):
 
 
 def engine_command(screen, wid):
+    root, preset = preset_base(wid)
     return [
         config.engine_executable(), "--assets-dir", config.ASSETS_DIR, "--fps", str(config.load_fps()),
-        "--screen-root", screen, "--bg", os.path.join(config.WORKSHOP_DIR, wid),
+        "--screen-root", screen, "--bg", os.path.join(config.WORKSHOP_DIR, root),
         "--scaling", scaling_for(screen), "--clamp", "border",
-        *audio_args(screen), *property_args(wid), *speed_args(screen),
+        *audio_args(screen), *property_args(wid, preset), *speed_args(screen),
     ]
 
 
@@ -208,6 +229,9 @@ def stop_previous(screen):
         return
     try:
         os.kill(old, signal.SIGTERM)
+        # Si la pausa por pantalla completa lo tenia congelado (SIGSTOP), el SIGTERM
+        # no se atiende hasta reanudarlo.
+        os.kill(old, signal.SIGCONT)
     except ProcessLookupError:
         return
     for _ in range(20):

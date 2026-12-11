@@ -1,0 +1,110 @@
+diff --git a/src/WallpaperEngine/Render/Objects/CText.cpp b/src/WallpaperEngine/Render/Objects/CText.cpp
+index 8368634f..884a08a4 100644
+--- a/src/WallpaperEngine/Render/Objects/CText.cpp
++++ b/src/WallpaperEngine/Render/Objects/CText.cpp
+@@ -1,5 +1,6 @@
+ #include "CText.h"
+ 
++#include <cmath>
+ #include <filesystem>
+ #include <vector>
+ 
+@@ -71,6 +72,69 @@ GLuint compileShader (GLenum type, const char* source) {
+     }
+     return shader;
+ }
++
++struct ParentTransform {
++    glm::vec3 origin { 0.0f };
++    glm::vec3 scale { 1.0f };
++    float angle = 0.0f;
++};
++
++glm::vec2 rotateVec2 (const glm::vec2& value, float angle) {
++    const float cosAngle = std::cos (angle);
++    const float sinAngle = std::sin (angle);
++    return { value.x * cosAngle - value.y * sinAngle, value.x * sinAngle + value.y * cosAngle };
++}
++
++ParentTransform localTransformOf (const WallpaperEngine::Data::Model::Object& object) {
++    ParentTransform local;
++    local.origin = object.origin->value->getVec3 ();
++
++    if (object.is<WallpaperEngine::Data::Model::Image> ()) {
++	const auto* image = object.as<WallpaperEngine::Data::Model::Image> ();
++	local.scale = image->scale->value->getVec3 ();
++	local.angle = image->angles->value->getVec3 ().z;
++    } else if (object.is<WallpaperEngine::Data::Model::Text> ()) {
++	local.scale = object.as<WallpaperEngine::Data::Model::Text> ()->scale->value->getVec3 ();
++    } else {
++	local.scale = object.groupScale->value->getVec3 ();
++	local.angle = object.groupAngles->value->getVec3 ().z;
++    }
++
++    return local;
++}
++
++// Accumulated transform of the parents of `object` (identity when it has none). Same
++// folding as CImage::resolveTransform: text layers parented to another layer (clock
++// date/day, media-panel title/artist) are positioned and scaled relative to it.
++ParentTransform resolveParentTransform (const Wallpapers::CScene& scene, const WallpaperEngine::Data::Model::Object& object) {
++    constexpr int kMaxParentDepth = 32;
++    const WallpaperEngine::Data::Model::Object* chain[kMaxParentDepth];
++    int count = 0;
++    const auto* current = &object;
++
++    while (current->parent.has_value () && count < kMaxParentDepth) {
++	const auto* parentObject = scene.getObject (current->parent.value ());
++	if (parentObject == nullptr) {
++	    break;
++	}
++	current = &parentObject->getObject ();
++	chain[count++] = current;
++    }
++
++    ParentTransform resolved;
++    for (int i = count - 1; i >= 0; --i) {
++	ParentTransform local = localTransformOf (*chain[i]);
++	const glm::vec2 offset
++	    = rotateVec2 ({ local.origin.x * resolved.scale.x, local.origin.y * resolved.scale.y }, resolved.angle);
++	resolved = { { count - 1 == i ? local.origin.x : resolved.origin.x + offset.x,
++		       count - 1 == i ? local.origin.y : resolved.origin.y + offset.y,
++		       count - 1 == i ? local.origin.z : resolved.origin.z + local.origin.z * resolved.scale.z },
++		     local.scale * resolved.scale,
++		     local.angle + resolved.angle };
++    }
++
++    return resolved;
++}
+ } // namespace
+ 
+ CText::CText (Wallpapers::CScene& scene, const Text& text) :
+@@ -206,7 +270,8 @@ unsigned int CText::computeEffectivePixelSize () const {
+     // pointsize, would rasterize glyphs to ~2px on screen (invisible). Rasterize
+     // at higher resolution so that after the model scale is applied in render()
+     // the on-screen size matches the intended pointsize.
+-    const glm::vec3 initialScale = m_text.scale->value->getVec3 ();
++    const glm::vec3 initialScale
++	= m_text.scale->value->getVec3 () * resolveParentTransform (getScene (), m_text).scale;
+     const float avgScale = (initialScale.x + initialScale.y) * 0.5f;
+     const float compensate = (avgScale > 0.0f && avgScale < 1.0f) ? std::min (1.0f / avgScale, 32.0f) : 1.0f;
+     return std::max<unsigned int> (1u, static_cast<unsigned int> (m_text.pointSize->value->getFloat () * compensate));
+@@ -404,8 +469,16 @@ void CText::render () {
+ 
+     const glm::vec4 color = m_text.color->value->getVec4 ();
+     const float alpha = m_text.alpha->value->getFloat ();
+-    const glm::vec3 scale = m_text.scale->value->getVec3 ();
+-    const glm::vec3 origin = m_text.origin->value->getVec3 ();
++    const auto parent = resolveParentTransform (getScene (), m_text);
++    glm::vec3 scale = m_text.scale->value->getVec3 ();
++    glm::vec3 origin = m_text.origin->value->getVec3 ();
++
++    if (m_text.parent.has_value ()) {
++	const glm::vec2 offset
++	    = rotateVec2 ({ origin.x * parent.scale.x, origin.y * parent.scale.y }, parent.angle);
++	origin = { parent.origin.x + offset.x, parent.origin.y + offset.y, parent.origin.z + origin.z * parent.scale.z };
++	scale *= parent.scale;
++    }
+ 
+     // WE uses a Y-down coordinate system (origin at top-left, y increases downward).
+     // The final FBO is presented to screen with vflip=true on Wayland/GLFW, which maps

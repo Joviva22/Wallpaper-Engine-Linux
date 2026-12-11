@@ -176,6 +176,7 @@ ln -sf "$REPO_DIR/bin/wallpaperengine-picker" "$BIN_DIR/wallpaperengine-picker"
 ln -sf "$REPO_DIR/bin/wallpaperengine-rotate" "$BIN_DIR/wallpaperengine-rotate"
 ln -sf "$REPO_DIR/bin/wallpaperengine-tray" "$BIN_DIR/wallpaperengine-tray"
 ln -sf "$REPO_DIR/bin/wallpaperengine-autostart" "$BIN_DIR/wallpaperengine-autostart"
+ln -sf "$REPO_DIR/bin/wallpaperengine-fullscreen-pause" "$BIN_DIR/wallpaperengine-fullscreen-pause"
 
 if ! python3 -c "import gi; gi.require_version('AyatanaAppIndicator3','0.1')" 2>/dev/null \
    && ! python3 -c "import gi; gi.require_version('AppIndicator3','0.1')" 2>/dev/null; then
