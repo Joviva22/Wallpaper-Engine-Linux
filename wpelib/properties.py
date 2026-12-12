@@ -13,11 +13,14 @@ def list_properties(wid, timeout=8):
     {key, type, label, value, min, max, step, options: [(idx, label), ...]}.
     Los tipos posibles son: boolean, slider, combo, color, textinput.
     Devuelve [] si el wallpaper no existe o el motor no responde (p.ej. si crashea)."""
-    folder = f"{WORKSHOP_DIR}/{wid}"
+    from . import apply
+    root, preset = apply.preset_base(wid)
+    folder = f"{WORKSHOP_DIR}/{root}"
     try:
         result = subprocess.run(
             [engine_executable(), "--assets-dir", ASSETS_DIR, "--bg", folder, "--list-properties"],
             capture_output=True, text=True, timeout=timeout,
+            env=apply.engine_env(root),
         )
     except Exception:
         return []

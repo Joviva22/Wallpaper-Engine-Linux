@@ -428,6 +428,90 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(repair._fix_known_fragment_shaders(files), [])
         self.assertEqual(files, before)
 
+    def test_video_color_grading_and_bool_int_audio_bars_repairs(self):
+        import hashlib
+        from unittest import mock
+        f_video = "shaders/workshop/3605510527/effects/video.frag"
+        f_cg = "shaders/workshop/2795521260/effects/color_grading.frag"
+        f_ab = "shaders/workshop/2724617030/effects/Simple_Audio_Bars.frag"
+        raw_v = b"return clamp(0., 1., g_AudioSpectrum64Left[barID / 4][barID % 4]);"
+        raw_cg = b"const float cosAngle = cos(radians(u_hueShift));"
+        raw_ab = (
+            b"barLeft *= isLeftChannel; barRight *= isRightChannel;\n"
+            b"bar *= shapeCoord.x > 0.0 && shapeCoord.x * sign(endAngle - startAngle) < 1.0;"
+        )
+        files = {f_video: raw_v, f_cg: raw_cg, f_ab: raw_ab}
+        hashes = {
+            f_video: hashlib.sha256(raw_v).hexdigest(),
+            f_cg: hashlib.sha256(raw_cg).hexdigest(),
+        }
+        with mock.patch.object(repair, "_KNOWN_FRAGMENT_HASHES", hashes), \
+             mock.patch.object(repair, "_AUDIO_BARS_BOOL_INT_HASHES", {hashlib.sha256(raw_ab).hexdigest()}):
+            self.assertEqual(sorted(repair._fix_known_fragment_shaders(files)),
+                             ["Simple_Audio_Bars.frag", "color_grading.frag", "video.frag"])
+            self.assertEqual(repair._fix_known_fragment_shaders(files), [])
+        self.assertIn(b"g_AudioSpectrum64Left[int(barID)]", files[f_video])
+        self.assertIn(b"float cosAngle = cos(radians(u_hueShift));", files[f_cg])
+        self.assertNotIn(b"const float cosAngle", files[f_cg])
+        self.assertIn(b"barLeft *= (isLeftChannel ? 1 : 0);", files[f_ab])
+        self.assertIn(b"? 1 : 0)", files[f_ab])
+
+    def test_workshop_chromatic_frame_builder_tone_mapping_and_gradient_repairs(self):
+        import hashlib
+        from unittest import mock
+        f_ca = "shaders/workshop/2423877731/effects/chromatic_aberration.frag"
+        f_fb = "shaders/workshop/3624642656/effects/frame_builder.frag"
+        f_rm = "shaders/workshop/3624642656/effects/rounded_mask.frag"
+        f_tm = "shaders/workshop/2795521260/effects/color_grading___tone_mapping.frag"
+        f_sc = "shaders/effects/single_color.frag"
+        f_co = "shaders/effects/compose.frag"
+        f_ggv = "shaders/workshop/3347128360/effects/gradient_generator.vert"
+        f_ggf = "shaders/workshop/3347128360/effects/gradient_generator.frag"
+        files = {
+            f_ca: (
+                b"varying vec4 rValue;\r\nvarying vec4 timer;\r\n"
+                b"void main() {\r\n"
+                b"vec4 scene = texSample2D(g_Texture0, v_TexCoord);\r\n"
+                b"vec4 timer = texSample2D(g_Texture0, v_TexCoord);\r\n"
+                b"float pointer = g_PointerPosition * u_pointerSpeed;\r\n"
+                b"v_TexCoord += fmod(g_Time, M_PI_F / 10) * u_shiftSpeed;\r\n"
+                b"vec4 rValue = texSample2D(g_Texture0, v_TexCoord.xy - (u_rOffset * timer + pointer));\r\n"
+                b"vec3 finalColor = vec4(rValue.r, gValue.g, bValue.b, 0.1);\r\n}"
+            ),
+            f_fb: b"varying vec4 v_Size.xy;\nvec4 final = outside ? inSmooth : outSmooth;",
+            f_rm: b"int isNormal = step(innerSize.x, 0.001) * step(innerSize.y, 0.001);\nreturn (1 - isNormal);",
+            f_tm: (
+                b"vec3 mul(mat3 m, vec3 color) { return color; }\n"
+                b"color = mul(aces_input_matrix, color);\n"
+                b"if (INVERTCOLORS) color = pow(color, u_displayGamma);\n"
+                b"float mask = texSample2D(g_Texture1, v_TexCoord.xy);\n"
+                b"ApplyBlending(BLENDMODE, baseAlbedo.rgb, albedo, mask * albedo.a * u_alpha);"
+            ),
+            f_sc: b"void main() { gl_FragColor = vec4(v_TexCoord.xy, 0.0, 1.0); }",
+            f_co: b"vec3 lightPos = vec3(g_PointerPosition * ratCorr, 1.0);",
+            f_ggv: b"varying vec3 v_Colors[NCOLORS];\nvarying vec3 v_ColorSettings[NCOLORS];",
+            f_ggf: b"varying vec3 v_Colors[NCOLORS];\nvarying vec3 v_ColorSettings[NCOLORS];",
+        }
+        hashes = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+        with mock.patch.object(repair, "_KNOWN_FRAGMENT_HASHES", hashes):
+            fixed = repair._fix_known_fragment_shaders(files)
+            self.assertEqual(len(fixed), 8)
+            self.assertEqual(repair._fix_known_fragment_shaders(files), [])
+        self.assertNotIn(b"varying vec4 rValue;", files[f_ca])
+        self.assertIn(b"g_PointerPosition.x * u_pointerSpeed", files[f_ca])
+        self.assertIn(b"vec3 finalColor = vec3(rValue.r, gValue.g, bValue.b);", files[f_ca])
+        self.assertIn(b"varying vec4 v_Size;", files[f_fb])
+        self.assertIn(b"(outside != 0.0)", files[f_fb])
+        self.assertIn(b"float isNormal =", files[f_rm])
+        self.assertIn(b"(1.0 - isNormal)", files[f_rm])
+        self.assertIn(b"vec3 mulMat3(mat3 m, vec3 color)", files[f_tm])
+        self.assertIn(b"if (INVERTCOLORS != 0)", files[f_tm])
+        self.assertIn(b"texSample2D(g_Texture1, v_TexCoord.xy).r;", files[f_tm])
+        self.assertIn(b"varying vec2 v_TexCoord;", files[f_sc])
+        self.assertIn(b"g_PointerPosition * ratCorr.xy", files[f_co])
+        self.assertIn(b"v_Colors[NCOLORS / 4]", files[f_ggv])
+        self.assertIn(b"v_ColorSettings[NCOLORS / 4]", files[f_ggf])
+
     def test_no_pkg(self):
         os.remove(self.pkg) if os.path.exists(self.pkg) else None
         ok, _ = repair.attempt_repair("1")

@@ -83,6 +83,17 @@ class LivePreviewTest(Base):
         self.assertIn("desactivados", message)
         self.assertFalse(self.preview.running)
 
+    def test_command_resolves_preset_dependency_and_properties(self):
+        config.atomic_write_json(os.path.join(config.WORKSHOP_DIR, "123", "project.json"), {"type": "scene", "title": "base"})
+        config.atomic_write_json(
+            os.path.join(config.WORKSHOP_DIR, "456", "project.json"),
+            {"title": "preset", "dependency": "123", "preset": {"color": "1 0 0"}},
+        )
+        cmd = live_preview.preview_command("456")
+        self.assertEqual(cmd[cmd.index("--bg") + 1], os.path.join(config.WORKSHOP_DIR, "123"))
+        self.assertIn("--set-property", cmd)
+        self.assertIn("color=1 0 0", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

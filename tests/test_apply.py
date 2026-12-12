@@ -390,5 +390,28 @@ class EndToEndTest(unittest.TestCase):
             kill_pidfiles(conf)
 
 
+class PreRepairTest(Base):
+    def test_pre_repair_fixes_broken_project_before_launch(self):
+        import json
+        from unittest import mock
+        from wpelib import repair
+        wid = "777"
+        folder = os.path.join(config.WORKSHOP_DIR, wid)
+        os.makedirs(folder, exist_ok=True)
+        proj = os.path.join(folder, "project.json")
+        with open(proj, "w", encoding="utf-8") as f:
+            json.dump({
+                "type": "scene",
+                "file": "scene.json",
+                "general": {"properties": {"mode": {"type": "combo", "options": [{"label": "A", "value": 1}], "index": 0}}},
+            }, f)
+        with mock.patch.object(repair, "WORKSHOP_DIR", config.WORKSHOP_DIR):
+            self.assertTrue(apply.pre_repair_if_needed(wid, apply.log_file("eDP-1")))
+            self.assertTrue(os.path.isfile(proj + ".bak_original"))
+            self.assertFalse(apply.pre_repair_if_needed(wid, apply.log_file("eDP-1")))
+        fixed = config.load_json(proj, {})
+        self.assertEqual(fixed["general"]["properties"]["mode"]["value"], "1")
+
+
 if __name__ == "__main__":
     unittest.main()

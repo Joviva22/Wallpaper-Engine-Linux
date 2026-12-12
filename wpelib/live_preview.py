@@ -18,11 +18,12 @@ WINDOW_GEOMETRY = "0x0x960x540"
 
 
 def preview_command(wid, geometry=WINDOW_GEOMETRY, sound=False):
+    root, preset = apply.preset_base(wid)
     return [
         config.engine_executable(), "--assets-dir", config.ASSETS_DIR, "--fps", "30",
-        "--window", geometry, "--bg", os.path.join(config.WORKSHOP_DIR, wid),
+        "--window", geometry, "--bg", os.path.join(config.WORKSHOP_DIR, root),
         *(["--volume", "50"] if sound else ["--silent"]),
-        *apply.property_args(wid),
+        *apply.property_args(wid, preset),
     ]
 
 

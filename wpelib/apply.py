@@ -33,7 +33,8 @@ MAX_LOG_BYTES = 5 * 1024 * 1024
 STABLE_SECONDS = 15
 # Firmas de errores de datos de escena/proyecto que repair.py sabe corregir.
 REPAIRABLE_LOG_PATTERN = re.compile(
-    r"type_error\.302|Combo property must have a value|Projection must have (?:a )?(?:width|height)",
+    r"type_error\.302|Combo property must have a value|Projection must have (?:a )?(?:width|height)"
+    r"|GLSL (?:fragment|vertex) unit parsing Failed",
     re.IGNORECASE,
 )
 CRASH_LOG_PATTERN = re.compile(r"terminate called|Segmentation fault|Aborted \(core dumped\)|pure virtual method called")
@@ -284,14 +285,35 @@ def record_result(screen, wid, crashed, returncode=None, detail=""):
         atomic_write_json(config.KNOWN_BAD_FILE, current)
 
 
+def pre_repair_if_needed(wid, logfile):
+    """Repara preventivamente (con backup *.bak_original) un fondo recien descargado antes
+    de arrancar el motor si coincide con firmas/SHA256 conocidos. Respeta repairs_disabled()."""
+    target, _ = preset_base(wid)
+    if not os.path.isdir(os.path.join(config.WORKSHOP_DIR, target)):
+        return False
+    try:
+        from . import repair
+        changed, message = repair.attempt_repair(target, automatic=True)
+    except Exception:
+        return False
+    if changed:
+        append_bounded(
+            logfile,
+            f"[wallpaperengine-picker] auto-reparacion previa de {target}: {message}\n".encode(),
+            MAX_LOG_BYTES,
+        )
+    return changed
+
+
 def try_auto_repair(wid, logfile, log_offset, repairable=None):
     """Si el crash tiene la firma de un bug de formato que repair.py sabe corregir,
     lo repara (con backup scene.pkg.bak_original). Devuelve True si cambio algo."""
     if not (log_is_repairable(logfile, log_offset) if repairable is None else repairable):
         return False
     from . import repair
-    changed, message = repair.attempt_repair(wid, automatic=True)
-    append_bounded(logfile, f"[wallpaperengine-picker] auto-reparacion de {wid}: {message}\n".encode(), MAX_LOG_BYTES)
+    target, _ = preset_base(wid)
+    changed, message = repair.attempt_repair(target, automatic=True)
+    append_bounded(logfile, f"[wallpaperengine-picker] auto-reparacion de {target}: {message}\n".encode(), MAX_LOG_BYTES)
     return changed
 
 
@@ -373,6 +395,8 @@ def restart_screen(screen, wid, allow_repair=True, on_started=None, expected_pid
             on_started(False, reason)
         return
     logfile = log_file(screen)
+    if allow_repair:
+        pre_repair_if_needed(wid, logfile)
     with _Lock(_path(f"lock_{screen}.lock")):
         if expected_pid is not None and _read_pid(pid_file(screen)) != expected_pid:
             if on_started:

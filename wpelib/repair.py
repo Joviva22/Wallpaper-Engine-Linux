@@ -301,6 +301,22 @@ _KNOWN_FRAGMENT_HASHES = {
     "shaders/workshop/2844906964/effects/test_shader.frag": "683530058ca911911d5702699d9ad4f0a8cee7b4cb74f4ff953301f8bdbf0114",
     "shaders/workshop/3577773857/effects/sine_wave.frag": "f7c6acf28a9b8dacb938e9a94295dadb0e2b7faaa648ce49b7b53a9a496da486",
     "shaders/workshop/2799421411/effects/audio_responsive_oscilloscope.frag": "9acf31d49580b8b73d188bebe677a76921268c33230b2a9b5492ef437df976e7",
+    "shaders/workshop/3605510527/effects/video.frag": "9f32456a66ad23056e3f9dc0b491594393f77e759f57a719ed3f2edf69d1a8c6",
+    "shaders/workshop/2795521260/effects/color_grading.frag": "a937fdbb89d040ecb71591b3da76dd47c5df819b92311ce3a8804a40c470804f",
+    "shaders/workshop/2423877731/effects/chromatic_aberration.frag": "64a9867c54306173175f9382ba967eeafa4d8006bb4a3155813dc6b4f5272cd2",
+    "shaders/workshop/3624642656/effects/frame_builder.frag": "4498c8145e0ac09b5eb29b17e2be35200f3b9a185c65b70d99947b18e91e1f7a",
+    "shaders/workshop/3573886911/effects/frame_builder_by_gariam.frag": "e1506d1012652dbcc656f36a88c23aebcd8d1cd9204d6c3286959f66764cee86",
+    "shaders/workshop/3624642656/effects/rounded_mask.frag": "5b75d4b9ed69acfd4b32fae752908c4a62a0a3d108d43ebbd7fa21c1aedf0de2",
+    "shaders/workshop/2795521260/effects/color_grading___tone_mapping.frag": "1e27f6b23af40d534ae3bc0637fe5ec864eaddd4bb383f7870b1409b942f1cc3",
+    "shaders/effects/single_color.frag": "d90112a27b3661a32d9cc0078c6e389f157b186182504bd3d73b7e806409910d",
+    "shaders/effects/compose.frag": "f79707a5772edaeb0eec502b0a52a4f6ea5d73d813a4dd40f82b0baefb316234",
+    "shaders/workshop/3347128360/effects/gradient_generator.frag": "f56bd187bbd11e0a5b57e5371ed848a4d347884766ff5a33cbd0e5a59b795a6f",
+    "shaders/workshop/3347128360/effects/gradient_generator.vert": "6d2d5cb5350a35f6b820983a0969bdb3337dd3e5d8ccb61dd73cb0cb524dc356",
+}
+
+_AUDIO_BARS_BOOL_INT_HASHES = {
+    "3ef3b5682caa3779d2b90520e77e1c6fffd28aeaafbb206eadc736830df79020",
+    "fc1e75a9b70cdc4420e6b246a189b4be94e8831b8f037ff2c9b7fabbe8f40495",
 }
 
 
@@ -315,15 +331,26 @@ def _fix_known_fragment_shaders(raw_by_name):
     accepted.setdefault("Simple_Audio_Bars.frag", set()).update({
         "8993311eeb3ea2d5be6665b0947351859a2ba5e102a8db4a870d30d12d9fc9ef",
         "4fb5eed2c8bf8abbdd29403cc82bb743c5350a9d37ffec48ad2b8c7edd8b7278",
+        *_AUDIO_BARS_BOOL_INT_HASHES,
     })
     accepted.setdefault("sine_wave.frag", set()).add(
         "a4e8822e605698745ce06f4d014d4dd1a589af8cc76317f44ed1f4bb07071d5f")
     for name, raw in list(raw_by_name.items()):
-        if not re.fullmatch(r"shaders/workshop/\d+/effects/[^/]+\.frag", name):
+        if not re.fullmatch(r"shaders/(?:workshop/\d+/)?effects/[^/]+\.(?:frag|vert)", name):
             continue
-        if hashlib.sha256(raw).hexdigest() not in accepted.get(name.rsplit("/", 1)[-1], set()):
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest not in accepted.get(name.rsplit("/", 1)[-1], set()):
             continue
-        if name.endswith(("Simple_Audio_Bars.frag", "sine_wave.frag")):
+        if digest in _AUDIO_BARS_BOOL_INT_HASHES:
+            new = raw.replace(
+                b"bar *= shapeCoord.x > 0.0 && shapeCoord.x * sign(endAngle - startAngle) < 1.0;",
+                b"bar *= ((shapeCoord.x > 0.0 && shapeCoord.x * sign(endAngle - startAngle) < 1.0) ? 1 : 0);",
+            )
+            new = new.replace(
+                b"barLeft *= isLeftChannel; barRight *= isRightChannel;",
+                b"barLeft *= (isLeftChannel ? 1 : 0); barRight *= (isRightChannel ? 1 : 0);",
+            )
+        elif name.endswith(("Simple_Audio_Bars.frag", "sine_wave.frag")):
             # También las funciones auxiliares transforman coordenadas: usan una
             # variable global mutable, inicializada al entrar en main.
             new = re.sub(rb"\bv_TexCoord\b", b"audioCoord", raw)
@@ -346,6 +373,96 @@ def _fix_known_fragment_shaders(raw_by_name):
             new = re.sub(rb"const (vec2|float) (userBalance|lowBalanceMultipier) = ([^;]+);",
                          defer_uniform_constant, raw)
             new = new.replace(b"void main() {", b"void main() {\r\n    " + b"\r\n    ".join(assignments), 1)
+        elif name.endswith("video.frag"):
+            new = raw.replace(
+                b"g_AudioSpectrum64Left[barID / 4][barID % 4]",
+                b"g_AudioSpectrum64Left[int(barID)]",
+            )
+        elif name.endswith("color_grading.frag"):
+            new = raw.replace(
+                b"const float cosAngle = cos(radians(u_hueShift));",
+                b"float cosAngle = cos(radians(u_hueShift));",
+            )
+        elif name.endswith("chromatic_aberration.frag"):
+            new = raw
+            for unused_varying in (
+                b"varying vec4 rValue;\r\n",
+                b"varying vec4 gValue;\r\n",
+                b"varying vec4 bValue;\r\n",
+                b"varying vec4 timer;\r\n",
+            ):
+                new = new.replace(unused_varying, b"")
+            new = new.replace(
+                b"vec4 scene = texSample2D(g_Texture0, v_TexCoord);",
+                b"vec2 caUV = v_TexCoord.xy;\r\n\tvec4 scene = texSample2D(g_Texture0, caUV);",
+            )
+            new = new.replace(
+                b"vec4 timer = texSample2D(g_Texture0, v_TexCoord);",
+                b"vec4 timer = texSample2D(g_Texture0, caUV);",
+            )
+            new = new.replace(
+                b"float pointer = g_PointerPosition * u_pointerSpeed;",
+                b"float pointer = g_PointerPosition.x * u_pointerSpeed;",
+            )
+            new = new.replace(
+                b"v_TexCoord += fmod(g_Time, M_PI_F / 10) * u_shiftSpeed;",
+                b"caUV += fmod(g_Time, M_PI_F / 10.0) * u_shiftSpeed;",
+            )
+            new = new.replace(
+                b"v_TexCoord.xy - (u_rOffset * timer + pointer)",
+                b"caUV - (u_rOffset * timer.xy + pointer)",
+            )
+            new = new.replace(
+                b"v_TexCoord.xy - (u_gOffset * timer + pointer)",
+                b"caUV - (u_gOffset * timer.xy + pointer)",
+            )
+            new = new.replace(
+                b"v_TexCoord.xy - (u_bOffset * timer + pointer)",
+                b"caUV - (u_bOffset * timer.xy + pointer)",
+            )
+            new = new.replace(
+                b"vec3 finalColor = vec4(rValue.r, gValue.g, bValue.b, 0.1);",
+                b"vec3 finalColor = vec3(rValue.r, gValue.g, bValue.b);",
+            )
+        elif name.endswith(("frame_builder.frag", "frame_builder_by_gariam.frag")):
+            new = raw.replace(b"varying vec4 v_Size.xy;", b"varying vec4 v_Size;")
+            new = new.replace(
+                b"vec4 final = outside ? inSmooth : outSmooth;",
+                b"vec4 final = (outside != 0.0) ? inSmooth : outSmooth;",
+            )
+        elif name.endswith("rounded_mask.frag"):
+            new = raw.replace(
+                b"int isNormal = step(innerSize.x, 0.001) * step(innerSize.y, 0.001);",
+                b"float isNormal = step(innerSize.x, 0.001) * step(innerSize.y, 0.001);",
+            )
+            new = new.replace(b"(1 - isNormal)", b"(1.0 - isNormal)")
+        elif name.endswith("color_grading___tone_mapping.frag"):
+            new = raw
+            new = new.replace(b"vec3 mul(mat3 m, vec3 color)", b"vec3 mulMat3(mat3 m, vec3 color)")
+            for mat_name in (b"aces_input_matrix", b"aces_output_matrix", b"LIN_2_LMS_MAT", b"LMS_2_LIN_MAT"):
+                new = new.replace(b"mul(" + mat_name + b",", b"mulMat3(" + mat_name + b",")
+            new = new.replace(b"if (INVERTCOLORS)", b"if (INVERTCOLORS != 0)")
+            new = new.replace(b"if (LINEARINVERT)", b"if (LINEARINVERT != 0)")
+            new = new.replace(b"if (INVERTVALUE)", b"if (INVERTVALUE != 0)")
+            new = new.replace(
+                b"float mask = texSample2D(g_Texture1, v_TexCoord.xy);",
+                b"float mask = texSample2D(g_Texture1, v_TexCoord.xy).r;",
+            )
+            new = new.replace(
+                b"ApplyBlending(BLENDMODE, baseAlbedo.rgb, albedo, mask * albedo.a * u_alpha)",
+                b"ApplyBlending(BLENDMODE, baseAlbedo.rgb, albedo.rgb, mask * albedo.a * u_alpha)",
+            )
+            new = new.replace(b"pow(color, u_displayGamma)", b"pow(color, CAST3(u_displayGamma))")
+            new = new.replace(b"pow(color, 1.0 / u_displayGamma)", b"pow(color, CAST3(1.0 / u_displayGamma))")
+            new = new.replace(b"pow(albedo.rgb, 2.2 / u_displayGamma)", b"pow(albedo.rgb, CAST3(2.2 / u_displayGamma))")
+            new = new.replace(b"pow(color / luma, u_lumaSaturation)", b"pow(color / luma, CAST3(u_lumaSaturation))")
+        elif name.endswith("single_color.frag"):
+            new = raw.replace(b"void main() {", b"varying vec2 v_TexCoord;\n\nvoid main() {", 1)
+        elif name.endswith("compose.frag"):
+            new = raw.replace(b"g_PointerPosition * ratCorr", b"g_PointerPosition * ratCorr.xy")
+        elif name.endswith(("gradient_generator.frag", "gradient_generator.vert")):
+            new = raw.replace(b"varying vec3 v_Colors[NCOLORS];", b"varying vec3 v_Colors[NCOLORS / 4];")
+            new = new.replace(b"varying vec3 v_ColorSettings[NCOLORS];", b"varying vec3 v_ColorSettings[NCOLORS / 4];")
         else:
             new = raw.replace(b"vec2 fragPos = v_TexCoord;", b"vec2 fragPos = v_TexCoord.xy;")
         if new != raw:
