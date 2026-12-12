@@ -32,6 +32,8 @@
 #   0026  animacion esqueletica Puppet Warp (MDLV0013-0023, MDLS/MDLA, skinning CPU y capas aditivas)
 #   0027  colores dominantes reales de caratula MPRIS, Vec.toJSON() y orden de escena en scripts
 #   0028  texturas/tamano de solidlayer, visibilidad heredada, startpaused/relative y estado MPRIS inicial
+#   0029  CText: tamano exacto a 300 DPI, eje Y corregido, UTF-8 con fuentes fallback, multilinea, alineacion y parser de texto
+#   0030  soporte de escenas y modelos 3D (.mdl MDLV0014-0026, MDLS/MDLA0007), camara en perspectiva, particulas 3D y FBOs compuestos
 #
 # Requisitos (Arch): git cmake sdl2 glm wayland-protocols xorg-xrandr lz4 ffmpeg mpv glfw
 # glew freeglut libpulse libcups at-spi2-core nss libxcomposite libxdamage nspr.

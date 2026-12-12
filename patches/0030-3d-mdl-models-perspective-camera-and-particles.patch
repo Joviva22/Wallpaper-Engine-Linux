@@ -1,0 +1,2062 @@
+From 70c5f0c06a1e6ec24e512ed5067cf626743fef87 Mon Sep 17 00:00:00 2001
+From: joviva <joviva@localhost>
+Date: Sat, 12 Dec 2026 13:15:16 +0100
+Subject: [PATCH] Add 3D .mdl model rendering, perspective camera, skeletal
+ animations, 3D particles, and composite FBOs
+
+---
+ CMakeLists.txt                                |    1 +
+ src/WallpaperEngine/Data/Model/Object.h       |   18 +
+ src/WallpaperEngine/Data/Model/Types.h        |    2 +
+ .../Data/Parsers/ObjectParser.cpp             |   42 +-
+ .../Data/Parsers/ObjectParser.h               |    2 +
+ .../Data/Parsers/WallpaperParser.cpp          |    9 +-
+ src/WallpaperEngine/Render/CFBO.cpp           |   13 +-
+ src/WallpaperEngine/Render/Camera.cpp         |   25 +
+ src/WallpaperEngine/Render/Camera.h           |    7 +
+ src/WallpaperEngine/Render/Objects/CImage.cpp |   28 +-
+ src/WallpaperEngine/Render/Objects/CImage.h   |    1 +
+ .../Render/Objects/CModel3D.cpp               | 1347 +++++++++++++++++
+ src/WallpaperEngine/Render/Objects/CModel3D.h |   55 +
+ .../Render/Objects/CParticle.cpp              |   49 +
+ .../Render/Wallpapers/CScene.cpp              |   79 +-
+ .../Scripting/Adapters/VectorAdapter.cpp      |   22 +-
+ 16 files changed, 1658 insertions(+), 42 deletions(-)
+ create mode 100644 src/WallpaperEngine/Render/Objects/CModel3D.cpp
+ create mode 100644 src/WallpaperEngine/Render/Objects/CModel3D.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 11565a1..0e7d193 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -434,6 +434,7 @@ set(COMMON_SOURCES
+     src/WallpaperEngine/Render/Objects/CRenderable.h
+     src/WallpaperEngine/Render/Objects/CImage.h
+     src/WallpaperEngine/Render/Objects/CImage.cpp
++    src/WallpaperEngine/Render/Objects/CModel3D.cpp
+     src/WallpaperEngine/Render/Objects/CSound.h
+     src/WallpaperEngine/Render/Objects/CSound.cpp
+     src/WallpaperEngine/Render/Objects/CParticle.h
+diff --git a/src/WallpaperEngine/Data/Model/Object.h b/src/WallpaperEngine/Data/Model/Object.h
+index 00e73a4..563802e 100644
+--- a/src/WallpaperEngine/Data/Model/Object.h
++++ b/src/WallpaperEngine/Data/Model/Object.h
+@@ -25,6 +25,7 @@ struct ObjectData {
+     std::string name;
+     std::vector<int> dependencies;
+     std::optional<int> parent;
++    std::optional<std::string> attachment;
+     /** The point of origin of the object */
+     UserSettingUniquePtr origin;
+     /** Transform fields for generic scene/group objects. Typed objects keep their own transform fields. */
+@@ -650,4 +651,21 @@ public:
+ 	Object (std::move (data)), LightData (std::move (lightData)) { };
+     ~Light () override = default;
+ };
++
++struct Model3DData {
++    std::string modelFile;
++    UserSettingUniquePtr scale;
++    UserSettingUniquePtr angles;
++    UserSettingUniquePtr visible;
++    UserSettingUniquePtr alpha;
++    UserSettingUniquePtr color;
++    std::vector<ImageAnimationLayerUniquePtr> animationLayers;
++};
++
++class Model3D : public Object, public Model3DData {
++public:
++    explicit Model3D (ObjectData data, Model3DData modelData) noexcept :
++	Object (std::move (data)), Model3DData (std::move (modelData)) { };
++    ~Model3D () override = default;
++};
+ } // namespace WallpaperEngine::Data::Model
+diff --git a/src/WallpaperEngine/Data/Model/Types.h b/src/WallpaperEngine/Data/Model/Types.h
+index 858a4f6..8f8fd5b 100644
+--- a/src/WallpaperEngine/Data/Model/Types.h
++++ b/src/WallpaperEngine/Data/Model/Types.h
+@@ -21,6 +21,7 @@ struct ImageEffectPassOverride;
+ class Particle;
+ class Text;
+ class Light;
++class Model3D;
+ class DynamicValue;
+ class Property;
+ class PropertySlider;
+@@ -53,6 +54,7 @@ using ImageUniquePtr = std::unique_ptr<Image>;
+ using ParticleUniquePtr = std::unique_ptr<Particle>;
+ using TextUniquePtr = std::unique_ptr<Text>;
+ using LightUniquePtr = std::unique_ptr<Light>;
++using Model3DUniquePtr = std::unique_ptr<Model3D>;
+ using MaterialUniquePtr = std::unique_ptr<Material>;
+ using MaterialPassUniquePtr = std::unique_ptr<MaterialPass>;
+ using EffectUniquePtr = std::unique_ptr<Effect>;
+diff --git a/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp b/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
+index 0487003..692cbaf 100644
+--- a/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
+@@ -19,6 +19,7 @@ using namespace WallpaperEngine::Data::Model;
+ 
+ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
+     const auto imageIt = it.find ("image");
++    const auto modelIt = it.find ("model");
+     const auto soundIt = it.find ("sound");
+     const auto particleIt = it.find ("particle");
+     const auto textIt = it.find ("text");
+@@ -35,6 +36,7 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
+ 	    .name = it.require<std::string> ("name", "Object must have a name"),
+ 	    .dependencies = parseDependencies (it),
+ 	    .parent = it.optional<int> ("parent"),
++	    .attachment = it.optional<std::string> ("attachment"),
+ 	    .origin = it.user ("origin", project.properties, glm::vec3 (0.0f)),
+ 	    .groupScale = it.user ("scale", project.properties, glm::vec3 (1.0f)),
+ 	    .groupAngles = it.user ("angles", project.properties, glm::vec3 (0.0f)),
+@@ -58,6 +60,7 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
+ 	    .name = name,
+ 	    .dependencies = parseDependencies (it),
+ 	    .parent = it.optional<int> ("parent"),
++	    .attachment = it.optional<std::string> ("attachment"),
+ 	    .origin = it.user ("origin", project.properties, glm::vec3 (0.0f)),
+ 	    .groupScale = it.user ("scale", project.properties, glm::vec3 (1.0f)),
+ 	    .groupAngles = it.user ("angles", project.properties, glm::vec3 (0.0f)),
+@@ -67,6 +70,8 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
+ 
+     if (imageIt != it.end () && imageIt->is_string ()) {
+ 	return parseImage (it, project, std::move (basedata), *imageIt);
++    } else if (modelIt != it.end () && modelIt->is_string ()) {
++	return parseModel3D (it, project, std::move (basedata), modelIt->get<std::string> ());
+     } else if (soundIt != it.end () && soundIt->is_array ()) {
+ 	return parseSound (it, std::move (basedata));
+     } else if (particleIt != it.end () && particleIt->is_string ()) {
+@@ -146,10 +151,25 @@ TextUniquePtr ObjectParser::parseText (const JSON& it, const Project& project, O
+ 	}
+     }
+ 
++    auto textSetting = it.user ("text", project.properties);
++    if (textSetting->property == nullptr && textSetting->value->getType () != DynamicValue::String) {
++	if (const auto rawText = it.optional ("text"); rawText.has_value ()) {
++	    if (rawText->is_string ()) {
++		textSetting->value->update (rawText->get<std::string> (), DynamicValue::UpdateSource::Initialization);
++	    } else if (rawText->is_object ()) {
++		if (const auto rawVal = rawText->optional ("value"); rawVal.has_value () && rawVal->is_string ()) {
++		    textSetting->value->update (
++			rawVal->get<std::string> (), DynamicValue::UpdateSource::Initialization
++		    );
++		}
++	    }
++	}
++    }
++
+     return std::make_unique<Text> (
+ 	std::move (base),
+ 	TextData {
+-	    .text = it.user ("text", project.properties),
++	    .text = std::move (textSetting),
+ 	    .font = it.optional ("font", std::string ()),
+ 	    .pointSize = it.user ("pointsize", project.properties, 32.0f),
+ 	    .size = it.optional ("size", glm::vec2 (0.0f)),
+@@ -182,6 +202,26 @@ ObjectParser::parseLight (const JSON& it, const Project& project, ObjectData bas
+     );
+ }
+ 
++Model3DUniquePtr
++ObjectParser::parseModel3D (const JSON& it, const Project& project, ObjectData base, const std::string& modelFile) {
++    const auto& properties = project.properties;
++    const auto& animationLayers = it.optional ("animationlayers");
++
++    return std::make_unique<Model3D> (
++	std::move (base),
++	Model3DData {
++	    .modelFile = modelFile,
++	    .scale = it.user ("scale", properties, glm::vec3 (1.0f)),
++	    .angles = it.user ("angles", properties, glm::vec3 (0.0f)),
++	    .visible = it.user ("visible", properties, true),
++	    .alpha = it.user ("alpha", properties, 1.0f),
++	    .color = it.color ("color", properties, Builders::ColorBuilder::White),
++	    .animationLayers = animationLayers.has_value () ? parseAnimationLayers (*animationLayers, project)
++							    : std::vector<ImageAnimationLayerUniquePtr> {},
++	}
++    );
++}
++
+ ImageUniquePtr
+ ObjectParser::parseImage (const JSON& it, const Project& project, ObjectData base, const std::string& image) {
+     const auto& properties = project.properties;
+diff --git a/src/WallpaperEngine/Data/Parsers/ObjectParser.h b/src/WallpaperEngine/Data/Parsers/ObjectParser.h
+index c033d57..a72fad3 100644
+--- a/src/WallpaperEngine/Data/Parsers/ObjectParser.h
++++ b/src/WallpaperEngine/Data/Parsers/ObjectParser.h
+@@ -25,6 +25,8 @@ private:
+     static ParticleUniquePtr parseParticle (const JSON& it, const Project& project, ObjectData base);
+     static TextUniquePtr parseText (const JSON& it, const Project& project, ObjectData base);
+     static LightUniquePtr parseLight (const JSON& it, const Project& project, ObjectData base, const std::string& kind);
++    static Model3DUniquePtr
++    parseModel3D (const JSON& it, const Project& project, ObjectData base, const std::string& modelFile);
+     static std::vector<ImageEffectUniquePtr> parseEffects (const JSON& it, const Project& project);
+     static ImageEffectUniquePtr parseEffect (const JSON& it, const Project& project);
+     static std::vector<ImageEffectPassOverrideUniquePtr>
+diff --git a/src/WallpaperEngine/Data/Parsers/WallpaperParser.cpp b/src/WallpaperEngine/Data/Parsers/WallpaperParser.cpp
+index 506c0ff..6fd9e31 100644
+--- a/src/WallpaperEngine/Data/Parsers/WallpaperParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/WallpaperParser.cpp
+@@ -90,9 +90,12 @@ SceneUniquePtr WallpaperParser::parseScene (const JSON& file, Project& project)
+                     .width  = projectionWidth,
+                     .height = projectionHeight,
+                     .isAuto = projectionAuto,
+-                    .nearz = camera.user ("nearz", properties, 0.0f),
+-                    .farz = camera.user ("farz", properties, 1000.0f),
+-                    .fov = camera.user ("fov", properties, 50.0f)
++                    .nearz = general.optional ("nearz").has_value () ? general.user ("nearz", properties, 0.1f)
++                                                                     : camera.user ("nearz", properties, 0.1f),
++                    .farz = general.optional ("farz").has_value () ? general.user ("farz", properties, 10000.0f)
++                                                                   : camera.user ("farz", properties, 10000.0f),
++                    .fov = general.optional ("fov").has_value () ? general.user ("fov", properties, 50.0f)
++                                                                 : camera.user ("fov", properties, 50.0f)
+                 }
+             },
+             .objects = parseObjects (objects, project),
+diff --git a/src/WallpaperEngine/Render/CFBO.cpp b/src/WallpaperEngine/Render/CFBO.cpp
+index d925d8f..2a7eee4 100644
+--- a/src/WallpaperEngine/Render/CFBO.cpp
++++ b/src/WallpaperEngine/Render/CFBO.cpp
+@@ -46,6 +46,14 @@ CFBO::CFBO (
+ 
+     // set the texture as the colour attachmend #0
+     glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, this->m_texture, 0);
++    // Attach a depth renderbuffer to the main scene FBO so 3D models can depth-test cleanly.
++    if (this->m_name == "_rt_FullFrameBuffer") {
++	glGenRenderbuffers (1, &this->m_depthbuffer);
++	glBindRenderbuffer (GL_RENDERBUFFER, this->m_depthbuffer);
++	glRenderbufferStorage (GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, textureWidth, textureHeight);
++	glFramebufferRenderbuffer (GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, this->m_depthbuffer);
++	glBindRenderbuffer (GL_RENDERBUFFER, 0);
++    }
+     // finally set the list of draw buffers
+     glDrawBuffers (1, drawBuffers);
+ 
+@@ -80,7 +88,10 @@ CFBO::CFBO (
+ }
+ 
+ CFBO::~CFBO () {
+-    // free opengl texture and framebuffer
++    // free opengl texture, optional depthbuffer and framebuffer
++    if (this->m_depthbuffer != GL_NONE) {
++	glDeleteRenderbuffers (1, &this->m_depthbuffer);
++    }
+     glDeleteTextures (1, &this->m_texture);
+     glDeleteFramebuffers (1, &this->m_framebuffer);
+ }
+diff --git a/src/WallpaperEngine/Render/Camera.cpp b/src/WallpaperEngine/Render/Camera.cpp
+index 6655670..3fbe8e0 100644
+--- a/src/WallpaperEngine/Render/Camera.cpp
++++ b/src/WallpaperEngine/Render/Camera.cpp
+@@ -25,6 +25,12 @@ const glm::mat4& Camera::getProjection () const { return this->m_projection; }
+ 
+ const glm::mat4& Camera::getLookAt () const { return this->m_lookat; }
+ 
++const glm::mat4& Camera::getPerspectiveProjection () const { return this->m_perspectiveProjection; }
++
++const glm::mat4& Camera::getPerspectiveLookAt () const { return this->m_perspectiveLookAt; }
++
++bool Camera::is3DScene () const { return this->m_is3DScene; }
++
+ bool Camera::isOrthogonal () const { return this->m_isOrthogonal; }
+ 
+ Wallpapers::CScene& Camera::getScene () const { return this->m_scene; }
+@@ -49,4 +55,23 @@ void Camera::setOrthogonalProjection (const float width, const float height) {
+     this->m_projection = glm::ortho<float> (-width / 2.0, width / 2.0, -height / 2.0, height / 2.0, nearz, farz);
+     this->m_projection = glm::translate (this->m_projection, this->getEye ());
+     this->m_isOrthogonal = true;
++}
++
++void Camera::setPerspectiveProjection (const float width, const float height) {
++    // Keep orthogonal projection valid for 2D HUD overlays & bloom passes,
++    // while storing dedicated 3D perspective matrices for CModel3D objects.
++    this->m_width = width;
++    this->m_height = height;
++    this->m_projection = glm::ortho<float> (-width / 2.0f, width / 2.0f, -height / 2.0f, height / 2.0f, -1000.0f, 1000.0f);
++    this->m_lookat = glm::mat4 (1.0f);
++    this->m_isOrthogonal = true;
++
++    const float aspect = (height > 0.0f) ? (width / height) : (16.0f / 9.0f);
++    const float fovDeg = glm::clamp (this->m_camera.projection.fov->value->getFloat (), 5.0f, 150.0f);
++    const float nearz = std::max (0.01f, this->m_camera.projection.nearz->value->getFloat ());
++    const float farz = std::max (nearz + 10.0f, this->m_camera.projection.farz->value->getFloat ());
++
++    this->m_perspectiveProjection = glm::perspective (glm::radians (fovDeg), aspect, nearz, farz);
++    this->m_perspectiveLookAt = glm::lookAt (this->getEye (), this->getCenter (), this->getUp ());
++    this->m_is3DScene = true;
+ }
+\ No newline at end of file
+diff --git a/src/WallpaperEngine/Render/Camera.h b/src/WallpaperEngine/Render/Camera.h
+index 79618e8..59fc501 100644
+--- a/src/WallpaperEngine/Render/Camera.h
++++ b/src/WallpaperEngine/Render/Camera.h
+@@ -20,12 +20,16 @@ public:
+     ~Camera ();
+ 
+     void setOrthogonalProjection (const float width, const float height);
++    void setPerspectiveProjection (const float width, const float height);
+ 
+     [[nodiscard]] const glm::vec3& getCenter () const;
+     [[nodiscard]] const glm::vec3& getEye () const;
+     [[nodiscard]] const glm::vec3& getUp () const;
+     [[nodiscard]] const glm::mat4& getProjection () const;
+     [[nodiscard]] const glm::mat4& getLookAt () const;
++    [[nodiscard]] const glm::mat4& getPerspectiveProjection () const;
++    [[nodiscard]] const glm::mat4& getPerspectiveLookAt () const;
++    [[nodiscard]] bool is3DScene () const;
+     [[nodiscard]] Wallpapers::CScene& getScene () const;
+     [[nodiscard]] bool isOrthogonal () const;
+     [[nodiscard]] float getWidth () const;
+@@ -38,8 +42,11 @@ private:
+     float m_width;
+     float m_height;
+     bool m_isOrthogonal = false;
++    bool m_is3DScene = false;
+     glm::mat4 m_projection = {};
+     glm::mat4 m_lookat = {};
++    glm::mat4 m_perspectiveProjection = {};
++    glm::mat4 m_perspectiveLookAt = {};
+     const SceneData::Camera& m_camera;
+     Wallpapers::CScene& m_scene;
+ };
+diff --git a/src/WallpaperEngine/Render/Objects/CImage.cpp b/src/WallpaperEngine/Render/Objects/CImage.cpp
+index 7013122..a13c363 100644
+--- a/src/WallpaperEngine/Render/Objects/CImage.cpp
++++ b/src/WallpaperEngine/Render/Objects/CImage.cpp
+@@ -1351,6 +1351,13 @@ bool CImage::shouldRenderFinalPass (bool isLastPass) const {
+ 	return false;
+     }
+ 
++    // In 3D perspective scenes, non-bloom CImage layers serve as offscreen composite
++    // textures (_rt_imageLayerComposite_*) or 3D-space planes; keep their offscreen
++    // FBO passes running but skip blitting them as flat 2D screen quads.
++    if (this->getScene ().getCamera ().is3DScene () && this->getId () != -1) {
++	return false;
++    }
++
+     const auto& debug = this->getScene ().getContext ().getApp ().getContext ().settings.render.debug;
+     return !(debug.noSolidFinal && this->getImage ().model->solidlayer);
+ }
+@@ -1407,12 +1414,14 @@ void CImage::render () {
+ 	return;
+     }
+ 
+-    if (!this->getImage ().visible->value->getBool ()) {
++    const bool offscreen3DComposite = this->getScene ().getCamera ().is3DScene () && this->getId () != -1;
++
++    if (!this->getImage ().visible->value->getBool () && !offscreen3DComposite) {
+ 	return;
+     }
+ 
+     // Respect ancestor visibility: hiding a parent group/layer hides its children
+-    {
++    if (!offscreen3DComposite) {
+ 	constexpr int kMaxParentDepth = 32;
+ 	const Object* cur = &this->getImage ();
+ 	for (int depth = 0; depth < kMaxParentDepth && cur->parent.has_value (); depth++) {
+@@ -1464,13 +1473,22 @@ void CImage::render () {
+     auto cur = this->m_passes.begin ();
+ 
+     for (const auto end = this->m_passes.end (); cur != end; ++cur) {
+-	if (std::next (cur) == end) {
++	if (std::next (cur) == end && !offscreen3DComposite) {
+ 	    glColorMask (true, true, true, false);
+ 	}
+ 
+ 	(*cur)->render ();
+     }
+ 
++    if (offscreen3DComposite) {
++	glColorMask (true, true, true, true);
++	glBindFramebuffer (GL_FRAMEBUFFER, this->getScene ().getWallpaperFramebuffer ());
++	glViewport (
++	    0, 0, static_cast<GLsizei> (this->getScene ().getFBO ()->getRealWidth ()),
++	    static_cast<GLsizei> (this->getScene ().getFBO ()->getRealHeight ())
++	);
++    }
++
+ #if !NDEBUG
+     glPopDebugGroup ();
+ #endif /* DEBUG */
+@@ -1673,6 +1691,10 @@ glm::vec2 CImage::getSize () const {
+ 
+ GLuint CImage::getSceneSpacePosition () const { return this->m_sceneSpacePosition; }
+ 
++std::shared_ptr<const CFBO> CImage::getCompositeOutput () const {
++    return this->m_currentSubFBO != nullptr ? this->m_currentSubFBO : this->m_mainFBO;
++}
++
+ GLuint CImage::getCopySpacePosition () const { return this->m_copySpacePosition; }
+ 
+ GLuint CImage::getPassSpacePosition () const { return this->m_passSpacePosition; }
+diff --git a/src/WallpaperEngine/Render/Objects/CImage.h b/src/WallpaperEngine/Render/Objects/CImage.h
+index b1bc927..7e39048 100644
+--- a/src/WallpaperEngine/Render/Objects/CImage.h
++++ b/src/WallpaperEngine/Render/Objects/CImage.h
+@@ -40,6 +40,7 @@ public:
+     [[nodiscard]] glm::vec2 getSize () const;
+ 
+     [[nodiscard]] GLuint getSceneSpacePosition () const;
++    [[nodiscard]] std::shared_ptr<const CFBO> getCompositeOutput () const;
+     [[nodiscard]] GLuint getCopySpacePosition () const;
+     [[nodiscard]] GLuint getPassSpacePosition () const;
+     [[nodiscard]] GLuint getTexCoordCopy () const;
+diff --git a/src/WallpaperEngine/Render/Objects/CModel3D.cpp b/src/WallpaperEngine/Render/Objects/CModel3D.cpp
+new file mode 100644
+index 0000000..f7ae6d9
+--- /dev/null
++++ b/src/WallpaperEngine/Render/Objects/CModel3D.cpp
+@@ -0,0 +1,1347 @@
++#include "CModel3D.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <unordered_map>
++
++#include <glm/gtc/matrix_transform.hpp>
++#include <glm/gtc/quaternion.hpp>
++#include <glm/gtc/type_ptr.hpp>
++
++#include "WallpaperEngine/Data/Assets/Texture.h"
++#include "WallpaperEngine/Data/JSON.h"
++#include "WallpaperEngine/Data/Model/DynamicValue.h"
++#include "WallpaperEngine/Data/Model/Object.h"
++#include "WallpaperEngine/Data/Model/UserSetting.h"
++#include "WallpaperEngine/Data/Model/Wallpaper.h"
++#include "WallpaperEngine/Logging/Log.h"
++#include "WallpaperEngine/Render/Camera.h"
++#include "WallpaperEngine/Render/Objects/CImage.h"
++#include "WallpaperEngine/Render/RenderContext.h"
++#include "WallpaperEngine/Render/TextureProvider.h"
++#include "WallpaperEngine/Render/Wallpapers/CScene.h"
++
++extern float g_Time;
++
++using namespace WallpaperEngine::Render::Objects;
++using namespace WallpaperEngine::Data::Model;
++
++namespace {
++struct ModelBone {
++    std::string name;
++    int32_t parent = -1;
++    glm::mat4 localBindMatrix { 1.0f };
++    glm::mat4 invBindWorldMatrix { 1.0f };
++    glm::vec3 bindPos { 0.0f };
++    glm::quat bindRot { 1.0f, 0.0f, 0.0f, 0.0f };
++    glm::vec3 bindScale { 1.0f };
++};
++
++struct ModelKeyframe {
++    glm::vec3 pos { 0.0f };
++    glm::quat rot { 1.0f, 0.0f, 0.0f, 0.0f };
++    glm::vec3 scale { 1.0f };
++};
++
++struct ModelAnimation {
++    int32_t id = 0;
++    std::string name;
++    std::string mode = "loop";
++    float fps = 30.0f;
++    uint32_t frameCount = 0;
++    std::vector<std::vector<ModelKeyframe>> boneTracks;
++};
++
++struct SubmeshMaterial {
++    std::string albedoName;
++    std::shared_ptr<const WallpaperEngine::Render::TextureProvider> albedo;
++    glm::vec4 color { 1.0f };
++    bool alphaToCoverage = false;
++    bool translucent = false;
++    bool additive = false;
++    bool doubleSided = false;
++    bool depthTest = true;
++    bool depthWrite = true;
++    bool unlit = false;
++};
++
++struct SubmeshData {
++    std::vector<glm::vec3> positions;
++    std::vector<glm::vec3> normals;
++    std::vector<glm::vec2> uvs;
++    std::vector<glm::uvec4> boneIndices;
++    std::vector<glm::vec4> boneWeights;
++    std::vector<uint16_t> indices;
++    bool skinned = false;
++    SubmeshMaterial material;
++
++    // Shared static GPU buffers (IBO is always shared; VAO/VBO shared for non-skinned submeshes)
++    GLuint staticVao = 0;
++    GLuint staticVbo = 0;
++    GLuint ibo = 0;
++};
++
++struct SharedShaderState {
++    GLuint program = 0;
++    int refCount = 0;
++    GLint uMVP = -1;
++    GLint uModel = -1;
++    GLint uNormalMat = -1;
++    GLint uColor = -1;
++    GLint uAmbient = -1;
++    GLint uSkylight = -1;
++    GLint uLightPos = -1;
++    GLint uLightColor = -1;
++    GLint uLightRadius = -1;
++    GLint uLightCount = -1;
++    GLint uEyePos = -1;
++    GLint uAlbedo = -1;
++    GLint uHasTexture = -1;
++    GLint uAlphaCutoff = -1;
++    GLint uUnlit = -1;
++};
++
++SharedShaderState g_shaderState;
++
++const char* kModelVertexShader = R"glsl(
++#version 330 core
++layout(location = 0) in vec3 aPos;
++layout(location = 1) in vec3 aNormal;
++layout(location = 2) in vec2 aUV;
++
++uniform mat4 uMVP;
++uniform mat4 uModel;
++uniform mat3 uNormalMat;
++
++out vec3 vWorldPos;
++out vec3 vWorldNormal;
++out vec2 vUV;
++
++void main() {
++    vec4 worldPos = uModel * vec4(aPos, 1.0);
++    vWorldPos = worldPos.xyz;
++    vWorldNormal = normalize(uNormalMat * aNormal);
++    vUV = aUV;
++    gl_Position = uMVP * vec4(aPos, 1.0);
++}
++)glsl";
++
++const char* kModelFragmentShader = R"glsl(
++#version 330 core
++in vec3 vWorldPos;
++in vec3 vWorldNormal;
++in vec2 vUV;
++
++uniform sampler2D uAlbedo;
++uniform int uHasTexture;
++uniform vec4 uColor;
++uniform vec3 uAmbient;
++uniform vec3 uSkylight;
++uniform vec3 uLightPos[4];
++uniform vec3 uLightColor[4];
++uniform float uLightRadius[4];
++uniform int uLightCount;
++uniform vec3 uEyePos;
++uniform float uAlphaCutoff;
++uniform int uUnlit;
++
++out vec4 FragColor;
++
++void main() {
++    vec4 texColor = (uHasTexture != 0) ? texture(uAlbedo, vUV) : vec4(1.0);
++    vec4 base = texColor * uColor;
++    if (uAlphaCutoff > 0.0 && base.a < uAlphaCutoff) {
++        discard;
++    }
++
++    if (uUnlit != 0) {
++        FragColor = base;
++        return;
++    }
++
++    vec3 N = normalize(vWorldNormal);
++    if (!gl_FrontFacing) {
++        N = -N;
++    }
++    vec3 V = normalize(uEyePos - vWorldPos);
++
++    // Hemisphere ambient lighting from scene ambientcolor + skylightcolor
++    float hemi = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
++    vec3 ambientFloor = max(uAmbient, vec3(0.24));
++    vec3 skyTint = max(uSkylight, vec3(0.42));
++    vec3 lighting = mix(ambientFloor, skyTint, hemi) * 0.75;
++
++    // Gentle key directional sun light so 3D form always reads cleanly
++    vec3 keyDir = normalize(vec3(0.35, 0.85, 0.45));
++    float keyDiff = max(dot(N, keyDir), 0.0);
++    lighting += vec3(0.45) * keyDiff;
++
++    // Scene dynamic point lights with inverse-square falloff
++    for (int i = 0; i < uLightCount && i < 4; ++i) {
++        vec3 toLight = uLightPos[i] - vWorldPos;
++        float dist = length(toLight);
++        if (dist > 1e-4 && dist < uLightRadius[i]) {
++            vec3 L = toLight / dist;
++            float rangeFade = clamp(1.0 - dist / uLightRadius[i], 0.0, 1.0);
++            float att = (rangeFade * rangeFade) / (1.0 + dist * dist * 0.75);
++            float ndotl = max(dot(N, L), 0.0);
++            vec3 H = normalize(L + V);
++            float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.12;
++            lighting += uLightColor[i] * (ndotl + spec) * att;
++        }
++    }
++
++    // Soft highlight roll-off so overlapping point lights never blow out character colors
++    lighting = (lighting * 1.15) / (1.0 + lighting * 0.35);
++
++    FragColor = vec4(base.rgb * lighting, base.a);
++}
++)glsl";
++
++GLuint compileStage (GLenum type, const char* src) {
++    GLuint s = glCreateShader (type);
++    glShaderSource (s, 1, &src, nullptr);
++    glCompileShader (s);
++    GLint ok = GL_FALSE;
++    glGetShaderiv (s, GL_COMPILE_STATUS, &ok);
++    if (ok != GL_TRUE) {
++	char log[1024];
++	glGetShaderInfoLog (s, sizeof (log), nullptr, log);
++	sLog.error ("CModel3D shader compile failed: ", log);
++	glDeleteShader (s);
++	return 0;
++    }
++    return s;
++}
++
++bool acquireSharedShader () {
++    ++g_shaderState.refCount;
++    if (g_shaderState.program != 0) {
++	return true;
++    }
++
++    GLuint vs = compileStage (GL_VERTEX_SHADER, kModelVertexShader);
++    GLuint fs = compileStage (GL_FRAGMENT_SHADER, kModelFragmentShader);
++    if (vs == 0 || fs == 0) {
++	if (vs) glDeleteShader (vs);
++	if (fs) glDeleteShader (fs);
++	return false;
++    }
++
++    GLuint prog = glCreateProgram ();
++    glAttachShader (prog, vs);
++    glAttachShader (prog, fs);
++    glLinkProgram (prog);
++    glDeleteShader (vs);
++    glDeleteShader (fs);
++
++    GLint ok = GL_FALSE;
++    glGetProgramiv (prog, GL_LINK_STATUS, &ok);
++    if (ok != GL_TRUE) {
++	char log[1024];
++	glGetProgramInfoLog (prog, sizeof (log), nullptr, log);
++	sLog.error ("CModel3D shader link failed: ", log);
++	glDeleteProgram (prog);
++	return false;
++    }
++
++    g_shaderState.program = prog;
++    g_shaderState.uMVP = glGetUniformLocation (prog, "uMVP");
++    g_shaderState.uModel = glGetUniformLocation (prog, "uModel");
++    g_shaderState.uNormalMat = glGetUniformLocation (prog, "uNormalMat");
++    g_shaderState.uColor = glGetUniformLocation (prog, "uColor");
++    g_shaderState.uAmbient = glGetUniformLocation (prog, "uAmbient");
++    g_shaderState.uSkylight = glGetUniformLocation (prog, "uSkylight");
++    g_shaderState.uLightPos = glGetUniformLocation (prog, "uLightPos");
++    g_shaderState.uLightColor = glGetUniformLocation (prog, "uLightColor");
++    g_shaderState.uLightRadius = glGetUniformLocation (prog, "uLightRadius");
++    g_shaderState.uLightCount = glGetUniformLocation (prog, "uLightCount");
++    g_shaderState.uEyePos = glGetUniformLocation (prog, "uEyePos");
++    g_shaderState.uAlbedo = glGetUniformLocation (prog, "uAlbedo");
++    g_shaderState.uHasTexture = glGetUniformLocation (prog, "uHasTexture");
++    g_shaderState.uAlphaCutoff = glGetUniformLocation (prog, "uAlphaCutoff");
++    g_shaderState.uUnlit = glGetUniformLocation (prog, "uUnlit");
++    return true;
++}
++
++void releaseSharedShader () {
++    if (g_shaderState.refCount > 0) {
++	--g_shaderState.refCount;
++    }
++    if (g_shaderState.refCount == 0 && g_shaderState.program != 0) {
++	glDeleteProgram (g_shaderState.program);
++	g_shaderState.program = 0;
++    }
++}
++
++template <typename T>
++bool readRaw (const std::vector<char>& data, size_t& pos, size_t limit, T& out) {
++    if (pos + sizeof (T) > limit) {
++	return false;
++    }
++    std::memcpy (&out, data.data () + pos, sizeof (T));
++    pos += sizeof (T);
++    return true;
++}
++
++bool readCStr (const std::vector<char>& data, size_t& pos, size_t limit, std::string& out) {
++    size_t end = pos;
++    while (end < limit && data[end] != '\0') {
++	++end;
++    }
++    if (end >= limit) {
++	return false;
++    }
++    out.assign (data.data () + pos, end - pos);
++    pos = end + 1;
++    return true;
++}
++
++size_t findMarker (const std::vector<char>& data, size_t start, const char* prefix4) {
++    if (start + 9 > data.size ()) {
++	return data.size ();
++    }
++    for (size_t i = start; i + 9 <= data.size (); ++i) {
++	if (std::memcmp (data.data () + i, prefix4, 4) == 0 && data[i + 8] == '\0'
++	    && std::isdigit (static_cast<unsigned char> (data[i + 4]))
++	    && std::isdigit (static_cast<unsigned char> (data[i + 5]))
++	    && std::isdigit (static_cast<unsigned char> (data[i + 6]))
++	    && std::isdigit (static_cast<unsigned char> (data[i + 7]))) {
++	    return i;
++	}
++    }
++    return data.size ();
++}
++
++glm::quat eulerXYZToQuat (const glm::vec3& euler) {
++    const glm::quat qx = glm::angleAxis (euler.x, glm::vec3 (1.0f, 0.0f, 0.0f));
++    const glm::quat qy = glm::angleAxis (euler.y, glm::vec3 (0.0f, 1.0f, 0.0f));
++    const glm::quat qz = glm::angleAxis (euler.z, glm::vec3 (0.0f, 0.0f, 1.0f));
++    return glm::normalize (qz * qy * qx);
++}
++
++void decomposeBindMatrix (const glm::mat4& mat, glm::vec3& pos, glm::quat& rot, glm::vec3& scale) {
++    pos = glm::vec3 (mat[3]);
++    glm::vec3 col0 (mat[0]);
++    glm::vec3 col1 (mat[1]);
++    glm::vec3 col2 (mat[2]);
++
++    scale.x = glm::length (col0);
++    scale.y = glm::length (col1);
++    scale.z = glm::length (col2);
++
++    glm::mat3 rotMat (1.0f);
++    if (scale.x > 1e-6f) rotMat[0] = col0 / scale.x;
++    if (scale.y > 1e-6f) rotMat[1] = col1 / scale.y;
++    if (scale.z > 1e-6f) rotMat[2] = col2 / scale.z;
++
++    if (glm::determinant (rotMat) < 0.0f) {
++	scale.x = -scale.x;
++	rotMat[0] = -rotMat[0];
++    }
++    rot = glm::normalize (glm::quat_cast (rotMat));
++}
++
++glm::mat4 composeLocalTransform (const glm::vec3& origin, const glm::vec3& angles, const glm::vec3& scale) {
++    glm::mat4 m = glm::translate (glm::mat4 (1.0f), origin);
++    if (angles.z != 0.0f) m = glm::rotate (m, angles.z, glm::vec3 (0.0f, 0.0f, 1.0f));
++    if (angles.y != 0.0f) m = glm::rotate (m, angles.y, glm::vec3 (0.0f, 1.0f, 0.0f));
++    if (angles.x != 0.0f) m = glm::rotate (m, angles.x, glm::vec3 (1.0f, 0.0f, 0.0f));
++    m = glm::scale (m, scale);
++    return m;
++}
++
++std::string toLowerAscii (std::string s) {
++    for (char& c : s) {
++	c = static_cast<char> (std::tolower (static_cast<unsigned char> (c)));
++    }
++    return s;
++}
++
++SubmeshMaterial loadSubmeshMaterial (
++    const std::string& matPath, WallpaperEngine::Render::Wallpapers::CScene& scene
++) {
++    SubmeshMaterial mat {};
++    if (matPath.empty ()) {
++	return mat;
++    }
++    try {
++	const auto jsonStr = scene.getAssetLocator ().readString (matPath);
++	const auto root = WallpaperEngine::Data::JSON::JSON::parse (jsonStr);
++	const auto passesOpt = root.optional ("passes");
++	if (!passesOpt.has_value () || !passesOpt->is_array () || passesOpt->empty ()) {
++	    return mat;
++	}
++	const auto& pass = (*passesOpt)[0];
++	const std::string blending = toLowerAscii (pass.optional<std::string> ("blending", "normal"));
++	if (blending == "alphatocoverage") {
++	    mat.alphaToCoverage = true;
++	} else if (blending == "translucent" || blending == "alpha") {
++	    mat.translucent = true;
++	    mat.depthWrite = false;
++	} else if (blending == "additive") {
++	    mat.additive = true;
++	    mat.depthWrite = false;
++	}
++
++	const std::string cull = toLowerAscii (pass.optional<std::string> ("cullmode", "normal"));
++	if (cull == "nocull") {
++	    mat.doubleSided = true;
++	}
++	const std::string depthTest = toLowerAscii (pass.optional<std::string> ("depthtest", "enabled"));
++	if (depthTest == "disabled") {
++	    mat.depthTest = false;
++	}
++	const std::string depthWrite = toLowerAscii (pass.optional<std::string> ("depthwrite", ""));
++	if (depthWrite == "disabled") {
++	    mat.depthWrite = false;
++	} else if (depthWrite == "enabled") {
++	    mat.depthWrite = true;
++	}
++
++	if (const auto combos = pass.optional ("combos"); combos.has_value () && combos->is_object ()) {
++	    if (const auto litIt = combos->find ("LIGHTING"); litIt != combos->end () && litIt->is_number ()) {
++		if (litIt->get<int> () == 0) {
++		    mat.unlit = true;
++		}
++	    }
++	}
++
++	if (const auto consts = pass.optional ("constantshadervalues"); consts.has_value () && consts->is_object ()) {
++	    if (const auto alphaIt = consts->find ("alpha"); alphaIt != consts->end () && alphaIt->is_number ()) {
++		mat.color.a = static_cast<float> (alphaIt->get<double> ());
++	    }
++	    if (const auto colIt = consts->find ("color"); colIt != consts->end () && colIt->is_string ()) {
++		try {
++		    const glm::vec3 c = *colIt;
++		    mat.color.r = c.r;
++		    mat.color.g = c.g;
++		    mat.color.b = c.b;
++		} catch (const std::exception&) { }
++	    }
++	}
++
++	if (const auto textures = pass.optional ("textures"); textures.has_value () && textures->is_array ()) {
++	    for (const auto& t : *textures) {
++		if (t.is_string ()) {
++		    const std::string texName = t.get<std::string> ();
++		    if (!texName.empty ()) {
++			mat.albedoName = texName;
++			if (texName.rfind ("_rt_", 0) != 0) {
++			    try {
++				mat.albedo = scene.getContext ().resolveTexture (texName);
++			    } catch (const std::exception& e) {
++				sLog.debug ("CModel3D: could not load texture '", texName, "': ", e.what ());
++			    }
++			}
++			break;
++		    }
++		}
++	    }
++	}
++    } catch (const std::exception& e) {
++	sLog.debug ("CModel3D: could not parse material '", matPath, "': ", e.what ());
++    }
++    return mat;
++}
++} // namespace
++
++struct CModel3D::ParsedAsset {
++    std::vector<SubmeshData> submeshes;
++    std::vector<ModelBone> bones;
++    std::unordered_map<std::string, size_t> boneNameToIndex;
++    std::vector<ModelAnimation> animations;
++    bool hasAnySkinned = false;
++
++    ~ParsedAsset () {
++	for (auto& s : submeshes) {
++	    if (s.staticVbo != 0) glDeleteBuffers (1, &s.staticVbo);
++	    if (s.staticVao != 0) glDeleteVertexArrays (1, &s.staticVao);
++	    if (s.ibo != 0) glDeleteBuffers (1, &s.ibo);
++	}
++    }
++};
++
++namespace {
++std::map<std::pair<const void*, std::string>, std::weak_ptr<CModel3D::ParsedAsset>> g_assetCache;
++
++std::shared_ptr<CModel3D::ParsedAsset>
++loadOrGetAsset (const std::string& modelPath, WallpaperEngine::Render::Wallpapers::CScene& scene) {
++    const auto cacheKey = std::make_pair (static_cast<const void*> (&scene.getAssetLocator ()), modelPath);
++    if (auto it = g_assetCache.find (cacheKey); it != g_assetCache.end ()) {
++	if (auto existing = it->second.lock ()) {
++	    return existing;
++	}
++    }
++
++    auto asset = std::make_shared<CModel3D::ParsedAsset> ();
++    std::vector<char> data;
++    try {
++	auto stream = scene.getAssetLocator ().read (modelPath);
++	stream->seekg (0, std::ios::end);
++	const auto sz = stream->tellg ();
++	if (sz < 21) {
++	    return nullptr;
++	}
++	stream->seekg (0, std::ios::beg);
++	data.resize (static_cast<size_t> (sz));
++	stream->read (data.data (), sz);
++    } catch (const std::exception& e) {
++	sLog.error ("CModel3D: cannot read model '", modelPath, "': ", e.what ());
++	return nullptr;
++    }
++
++    if (data.size () < 21 || std::memcmp (data.data (), "MDLV", 4) != 0 || data[8] != '\0') {
++	return nullptr;
++    }
++    const int mdlvVersion = (data[4] - '0') * 1000 + (data[5] - '0') * 100 + (data[6] - '0') * 10 + (data[7] - '0');
++
++    size_t pos = 9;
++    uint32_t mdlvFlags = 0;
++    uint32_t unk1 = 0;
++    uint32_t submeshCount = 0;
++    if (!readRaw (data, pos, data.size (), mdlvFlags) || !readRaw (data, pos, data.size (), unk1)
++	|| !readRaw (data, pos, data.size (), submeshCount) || submeshCount == 0 || submeshCount > 256) {
++	return nullptr;
++    }
++
++    asset->submeshes.reserve (submeshCount);
++    for (uint32_t sm = 0; sm < submeshCount; ++sm) {
++	std::string matPath;
++	uint32_t extra0 = 0;
++	if (!readCStr (data, pos, data.size (), matPath) || !readRaw (data, pos, data.size (), extra0)) {
++	    break;
++	}
++	if (mdlvVersion >= 23) {
++	    if (pos + 24 > data.size ()) break;
++	    pos += 24; // AABB min/max
++	}
++	uint32_t vflags = mdlvFlags;
++	if (mdlvVersion >= 16) {
++	    if (!readRaw (data, pos, data.size (), vflags)) break;
++	}
++	uint32_t vbytes = 0;
++	if (!readRaw (data, pos, data.size (), vbytes) || pos + vbytes > data.size ()) {
++	    break;
++	}
++
++	const bool hasSkin = (vflags & 0x01800000u) == 0x01800000u;
++	const size_t stride = hasSkin ? 80u : 48u;
++	if (vbytes == 0 || vbytes % stride != 0) {
++	    pos += vbytes;
++	    uint32_t ibytes = 0;
++	    if (!readRaw (data, pos, data.size (), ibytes) || pos + ibytes > data.size ()) break;
++	    pos += ibytes;
++	    if (mdlvVersion >= 23 && pos + 6 <= data.size ()) pos += 6;
++	    continue;
++	}
++
++	const size_t vcount = vbytes / stride;
++	SubmeshData sub {};
++	sub.skinned = hasSkin;
++	sub.positions.resize (vcount);
++	sub.normals.resize (vcount);
++	sub.uvs.resize (vcount);
++	if (hasSkin) {
++	    sub.boneIndices.resize (vcount);
++	    sub.boneWeights.resize (vcount);
++	}
++
++	for (size_t v = 0; v < vcount; ++v) {
++	    const char* vp = data.data () + pos + v * stride;
++	    std::memcpy (glm::value_ptr (sub.positions[v]), vp + 0, 12);
++	    std::memcpy (glm::value_ptr (sub.normals[v]), vp + 12, 12);
++	    // tangent vec4 at +24 (16 bytes)
++	    if (hasSkin) {
++		// Skinned 80-byte vertex layout: pos(12), normal(12), tangent(16), boneIds(16), boneWeights(16), uv(8)
++		std::memcpy (glm::value_ptr (sub.boneIndices[v]), vp + 40, 16);
++		std::memcpy (glm::value_ptr (sub.boneWeights[v]), vp + 56, 16);
++		std::memcpy (glm::value_ptr (sub.uvs[v]), vp + 72, 8);
++	    } else {
++		// Static 48-byte vertex layout: pos(12), normal(12), tangent(16), uv(8)
++		std::memcpy (glm::value_ptr (sub.uvs[v]), vp + 40, 8);
++	    }
++	}
++	pos += vbytes;
++
++	uint32_t ibytes = 0;
++	if (!readRaw (data, pos, data.size (), ibytes) || pos + ibytes > data.size () || ibytes % 2 != 0) {
++	    break;
++	}
++	const size_t icount = ibytes / 2;
++	sub.indices.resize (icount);
++	if (ibytes > 0) {
++	    std::memcpy (sub.indices.data (), data.data () + pos, ibytes);
++	}
++	pos += ibytes;
++
++	if (mdlvVersion >= 23) {
++	    if (pos + 6 > data.size ()) break;
++	    pos += 6;
++	}
++
++	sub.material = loadSubmeshMaterial (matPath, scene);
++
++	// Upload shared IBO
++	glGenBuffers (1, &sub.ibo);
++	glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, sub.ibo);
++	glBufferData (
++	    GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr> (sub.indices.size () * sizeof (uint16_t)),
++	    sub.indices.data (), GL_STATIC_DRAW
++	);
++
++	// Upload shared static VAO/VBO for non-skinned submeshes (pos3 + norm3 + uv2 = 8 floats)
++	if (!sub.skinned) {
++	    std::vector<float> interleaved (vcount * 8);
++	    for (size_t v = 0; v < vcount; ++v) {
++		interleaved[v * 8 + 0] = sub.positions[v].x;
++		interleaved[v * 8 + 1] = sub.positions[v].y;
++		interleaved[v * 8 + 2] = sub.positions[v].z;
++		interleaved[v * 8 + 3] = sub.normals[v].x;
++		interleaved[v * 8 + 4] = sub.normals[v].y;
++		interleaved[v * 8 + 5] = sub.normals[v].z;
++		interleaved[v * 8 + 6] = sub.uvs[v].x;
++		interleaved[v * 8 + 7] = sub.uvs[v].y;
++	    }
++	    glGenVertexArrays (1, &sub.staticVao);
++	    glGenBuffers (1, &sub.staticVbo);
++	    glBindVertexArray (sub.staticVao);
++	    glBindBuffer (GL_ARRAY_BUFFER, sub.staticVbo);
++	    glBufferData (
++		GL_ARRAY_BUFFER, static_cast<GLsizeiptr> (interleaved.size () * sizeof (float)), interleaved.data (),
++		GL_STATIC_DRAW
++	    );
++	    glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, sub.ibo);
++	    glEnableVertexAttribArray (0);
++	    glVertexAttribPointer (0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof (float), reinterpret_cast<void*> (0));
++	    glEnableVertexAttribArray (1);
++	    glVertexAttribPointer (
++		1, 3, GL_FLOAT, GL_FALSE, 8 * sizeof (float), reinterpret_cast<void*> (3 * sizeof (float))
++	    );
++	    glEnableVertexAttribArray (2);
++	    glVertexAttribPointer (
++		2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof (float), reinterpret_cast<void*> (6 * sizeof (float))
++	    );
++	    glBindVertexArray (0);
++	} else {
++	    asset->hasAnySkinned = true;
++	}
++
++	asset->submeshes.push_back (std::move (sub));
++    }
++
++    if (asset->submeshes.empty ()) {
++	return nullptr;
++    }
++
++    // Parse optional MDLS skeleton + MDLA animations
++    const size_t mdlsOffset = findMarker (data, pos, "MDLS");
++    if (mdlsOffset + 17 <= data.size ()) {
++	size_t spos = mdlsOffset + 9;
++	uint32_t mdlsEnd = 0;
++	uint32_t boneCount = 0;
++	if (readRaw (data, spos, data.size (), mdlsEnd) && readRaw (data, spos, data.size (), boneCount)
++	    && boneCount > 0 && boneCount <= 512) {
++	    const size_t skelLimit = std::min (static_cast<size_t> (mdlsEnd), data.size ());
++	    std::vector<ModelBone> bones;
++	    bones.reserve (boneCount);
++	    bool bonesOk = true;
++	    for (uint32_t b = 0; b < boneCount; ++b) {
++		std::string name;
++		uint32_t unk = 0;
++		int32_t parent = -1;
++		uint32_t matSize = 0;
++		if (!readCStr (data, spos, skelLimit, name) || !readRaw (data, spos, skelLimit, unk)
++		    || !readRaw (data, spos, skelLimit, parent) || !readRaw (data, spos, skelLimit, matSize)
++		    || matSize != 64 || spos + 64 > skelLimit) {
++		    bonesOk = false;
++		    break;
++		}
++		ModelBone bone {};
++		bone.name = name;
++		bone.parent = parent;
++		std::memcpy (glm::value_ptr (bone.localBindMatrix), data.data () + spos, 64);
++		spos += 64;
++
++		std::string constraints;
++		if (!readCStr (data, spos, skelLimit, constraints)) {
++		    bonesOk = false;
++		    break;
++		}
++		decomposeBindMatrix (bone.localBindMatrix, bone.bindPos, bone.bindRot, bone.bindScale);
++		bones.push_back (std::move (bone));
++	    }
++
++	    if (bonesOk && !bones.empty ()) {
++		std::vector<glm::mat4> bindWorld (bones.size (), glm::mat4 (1.0f));
++		std::vector<uint8_t> resolved (bones.size (), 0);
++		auto resolveBind = [&] (auto&& self, size_t idx, int depth) -> glm::mat4 {
++		    if (resolved[idx] == 2) return bindWorld[idx];
++		    if (resolved[idx] == 1 || depth > 64) return bones[idx].localBindMatrix;
++		    resolved[idx] = 1;
++		    glm::mat4 w = bones[idx].localBindMatrix;
++		    const int32_t p = bones[idx].parent;
++		    if (p >= 0 && static_cast<size_t> (p) < bones.size () && static_cast<size_t> (p) != idx) {
++			w = self (self, static_cast<size_t> (p), depth + 1) * w;
++		    }
++		    bindWorld[idx] = w;
++		    resolved[idx] = 2;
++		    return w;
++		};
++		for (size_t i = 0; i < bones.size (); ++i) {
++		    const glm::mat4 w = resolveBind (resolveBind, i, 0);
++		    const float det = glm::determinant (w);
++		    bones[i].invBindWorldMatrix = (std::abs (det) > 1e-8f) ? glm::inverse (w) : glm::mat4 (1.0f);
++		    asset->boneNameToIndex[bones[i].name] = i;
++		}
++		asset->bones = std::move (bones);
++	    }
++	}
++
++	const size_t mdlaOffset = findMarker (data, mdlsOffset + 9, "MDLA");
++	if (mdlaOffset + 17 <= data.size ()) {
++	    const int mdlaVersion = (data[mdlaOffset + 6] - '0') * 10 + (data[mdlaOffset + 7] - '0');
++	    size_t apos = mdlaOffset + 9;
++	    uint32_t mdlaEnd = 0;
++	    uint32_t animCount = 0;
++	    if (readRaw (data, apos, data.size (), mdlaEnd) && readRaw (data, apos, data.size (), animCount)
++		&& animCount > 0 && animCount <= 256) {
++		const size_t animLimit = std::min (static_cast<size_t> (mdlaEnd), data.size ());
++		for (uint32_t a = 0; a < animCount; ++a) {
++		    int32_t animId = 0;
++		    uint32_t animUnk = 0;
++		    std::string animName;
++		    std::string animMode;
++		    float fps = 30.0f;
++		    uint32_t frameCount = 0;
++		    uint32_t extra = 0;
++		    uint32_t trackCount = 0;
++		    if (!readRaw (data, apos, animLimit, animId) || !readRaw (data, apos, animLimit, animUnk)
++			|| !readCStr (data, apos, animLimit, animName) || !readCStr (data, apos, animLimit, animMode)
++			|| !readRaw (data, apos, animLimit, fps) || !readRaw (data, apos, animLimit, frameCount)
++			|| !readRaw (data, apos, animLimit, extra) || !readRaw (data, apos, animLimit, trackCount)
++			|| trackCount > 512) {
++			break;
++		    }
++
++		    ModelAnimation anim {};
++		    anim.id = animId;
++		    anim.name = animName;
++		    anim.mode = animMode;
++		    anim.fps = (std::isfinite (fps) && fps > 0.0f) ? fps : 30.0f;
++		    anim.frameCount = frameCount;
++		    anim.boneTracks.resize (trackCount);
++
++		    bool tracksOk = true;
++		    for (uint32_t bt = 0; bt < trackCount; ++bt) {
++			uint32_t btUnk = 0;
++			uint32_t trackBytes = 0;
++			if (!readRaw (data, apos, animLimit, btUnk) || !readRaw (data, apos, animLimit, trackBytes)
++			    || trackBytes % 36 != 0 || apos + trackBytes > animLimit) {
++			    tracksOk = false;
++			    break;
++			}
++			const size_t sampleCount = trackBytes / 36;
++			auto& samples = anim.boneTracks[bt];
++			samples.reserve (sampleCount);
++			for (size_t s = 0; s < sampleCount; ++s) {
++			    float raw[9] = {};
++			    std::memcpy (raw, data.data () + apos, 36);
++			    apos += 36;
++			    ModelKeyframe kf {};
++			    kf.pos = glm::vec3 (raw[0], raw[1], raw[2]);
++			    kf.rot = eulerXYZToQuat (glm::vec3 (raw[3], raw[4], raw[5]));
++			    kf.scale = glm::vec3 (raw[6], raw[7], raw[8]);
++			    samples.push_back (kf);
++			}
++		    }
++		    if (!tracksOk) break;
++		    asset->animations.push_back (std::move (anim));
++
++		    // Skip per-animation trailing metadata (blendshapes / AABB / events)
++		    uint32_t trailingCount = 0;
++		    if (!readRaw (data, apos, animLimit, trailingCount)) break;
++		    if (mdlaVersion >= 5) {
++			bool ok = true;
++			for (uint32_t bs = 0; bs < trailingCount; ++bs) {
++			    uint32_t bsIdx = 0;
++			    uint32_t bsBytes = 0;
++			    if (!readRaw (data, apos, animLimit, bsIdx) || !readRaw (data, apos, animLimit, bsBytes)
++				|| apos + bsBytes > animLimit) {
++				ok = false;
++				break;
++			    }
++			    apos += bsBytes;
++			}
++			if (!ok) break;
++		    }
++		    if (mdlaVersion >= 7) {
++			// MDLA0007 stores uint16 + 6-float AABB + uint8 (27 bytes), then eventCount
++			// (float time + cstring json), then a trailing uint32 before the next animation.
++			if (apos + 27 > animLimit) break;
++			apos += 27;
++			uint32_t eventCount = 0;
++			if (!readRaw (data, apos, animLimit, eventCount)) break;
++			bool ok = true;
++			for (uint32_t ev = 0; ev < eventCount; ++ev) {
++			    float evTime = 0.0f;
++			    std::string evJson;
++			    if (!readRaw (data, apos, animLimit, evTime) || !readCStr (data, apos, animLimit, evJson)) {
++				ok = false;
++				break;
++			    }
++			}
++			if (!ok) break;
++			uint32_t animTail = 0;
++			if (apos + 4 <= animLimit) {
++			    readRaw (data, apos, animLimit, animTail);
++			}
++		    } else if (mdlaVersion >= 6) {
++			uint32_t eventCount = 0;
++			if (!readRaw (data, apos, animLimit, eventCount)) break;
++			bool ok = true;
++			for (uint32_t ev = 0; ev < eventCount; ++ev) {
++			    uint32_t evFrame = 0;
++			    std::string evName;
++			    if (!readRaw (data, apos, animLimit, evFrame) || !readCStr (data, apos, animLimit, evName)) {
++				ok = false;
++				break;
++			    }
++			}
++			if (!ok) break;
++		    }
++		}
++	    }
++	}
++    }
++
++    g_assetCache[cacheKey] = asset;
++    return asset;
++}
++} // namespace
++
++CModel3D::CModel3D (Wallpapers::CScene& scene, const Model3D& model) :
++    CObject (scene, model), ScriptableObject (scene, model), m_model (model) {
++    this->registerProperty ("origin", *model.origin->value);
++    this->registerProperty ("scale", *model.scale->value);
++    this->registerProperty ("angles", *model.angles->value);
++    this->registerProperty ("visible", *model.visible->value);
++    this->registerProperty ("alpha", *model.alpha->value);
++    this->registerProperty ("color", *model.color->value);
++}
++
++CModel3D::~CModel3D () {
++    for (auto& sk : this->m_skinnedSubmeshes) {
++	if (sk.vbo != 0) glDeleteBuffers (1, &sk.vbo);
++	if (sk.vao != 0) glDeleteVertexArrays (1, &sk.vao);
++    }
++    this->m_skinnedSubmeshes.clear ();
++    this->m_asset.reset ();
++    if (this->m_valid) {
++	releaseSharedShader ();
++    }
++}
++
++void CModel3D::setup () {
++    if (!acquireSharedShader ()) {
++	return;
++    }
++
++    this->m_asset = loadOrGetAsset (this->m_model.modelFile, this->getScene ());
++    if (!this->m_asset || this->m_asset->submeshes.empty ()) {
++	releaseSharedShader ();
++	return;
++    }
++
++    if (!this->m_asset->bones.empty ()) {
++	const size_t n = this->m_asset->bones.size ();
++	this->m_boneWorldMatrices.assign (n, glm::mat4 (1.0f));
++	this->m_skinMatrices.assign (n, glm::mat4 (1.0f));
++    }
++
++    if (this->m_asset->hasAnySkinned) {
++	this->m_skinnedSubmeshes.resize (this->m_asset->submeshes.size ());
++	for (size_t i = 0; i < this->m_asset->submeshes.size (); ++i) {
++	    const auto& sub = this->m_asset->submeshes[i];
++	    if (!sub.skinned) continue;
++	    auto& sk = this->m_skinnedSubmeshes[i];
++	    sk.scratchVerts.resize (sub.positions.size () * 8, 0.0f);
++	    glGenVertexArrays (1, &sk.vao);
++	    glGenBuffers (1, &sk.vbo);
++	    glBindVertexArray (sk.vao);
++	    glBindBuffer (GL_ARRAY_BUFFER, sk.vbo);
++	    glBufferData (
++		GL_ARRAY_BUFFER, static_cast<GLsizeiptr> (sk.scratchVerts.size () * sizeof (float)), nullptr,
++		GL_DYNAMIC_DRAW
++	    );
++	    glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, sub.ibo);
++	    glEnableVertexAttribArray (0);
++	    glVertexAttribPointer (0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof (float), reinterpret_cast<void*> (0));
++	    glEnableVertexAttribArray (1);
++	    glVertexAttribPointer (
++		1, 3, GL_FLOAT, GL_FALSE, 8 * sizeof (float), reinterpret_cast<void*> (3 * sizeof (float))
++	    );
++	    glEnableVertexAttribArray (2);
++	    glVertexAttribPointer (
++		2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof (float), reinterpret_cast<void*> (6 * sizeof (float))
++	    );
++	    glBindVertexArray (0);
++	}
++	this->updateSkeleton (0.0f);
++	this->updateSkinnedBuffers ();
++    }
++
++    this->m_valid = true;
++}
++
++bool CModel3D::isVisibleWithAncestors () const {
++    if (!this->m_model.visible->value->getBool ()) {
++	return false;
++    }
++    constexpr int kMaxParentDepth = 32;
++    const Object* cur = &this->m_model;
++    for (int depth = 0; depth < kMaxParentDepth && cur->parent.has_value (); ++depth) {
++	const auto* parentObj = this->getScene ().getObject (cur->parent.value ());
++	if (parentObj == nullptr) break;
++	cur = &parentObj->getObject ();
++	if (cur->is<Model3D> ()) {
++	    if (!cur->as<Model3D> ()->visible->value->getBool ()) return false;
++	} else if (cur->is<Image> ()) {
++	    if (!cur->as<Image> ()->visible->value->getBool ()) return false;
++	} else if (cur->is<Text> ()) {
++	    if (!cur->as<Text> ()->visible->value->getBool ()) return false;
++	} else if (cur->groupVisible && cur->groupVisible->value && !cur->groupVisible->value->getBool ()) {
++	    return false;
++	}
++    }
++    return true;
++}
++
++std::optional<glm::mat4> CModel3D::getAttachmentMatrix (const std::string& name) const {
++    if (!this->m_asset || this->m_boneWorldMatrices.empty ()) {
++	return std::nullopt;
++    }
++    const auto it = this->m_asset->boneNameToIndex.find (name);
++    if (it == this->m_asset->boneNameToIndex.end () || it->second >= this->m_boneWorldMatrices.size ()) {
++	return std::nullopt;
++    }
++    return this->m_boneWorldMatrices[it->second];
++}
++
++glm::mat4 CModel3D::resolveWorldMatrix () const {
++    constexpr int kMaxParentDepth = 32;
++    const Object* chain[kMaxParentDepth];
++    int count = 0;
++    const Object* cur = &this->m_model;
++    while (cur != nullptr && count < kMaxParentDepth) {
++	chain[count++] = cur;
++	if (!cur->parent.has_value ()) break;
++	const auto* parentObj = this->getScene ().getObject (cur->parent.value ());
++	if (parentObj == nullptr) break;
++	cur = &parentObj->getObject ();
++    }
++
++    glm::mat4 world (1.0f);
++    for (int i = count - 1; i >= 0; --i) {
++	const Object* obj = chain[i];
++
++	// If this object is attached to a named bone on its parent 3D model, apply that bone's transform first.
++	if (obj->attachment.has_value () && i + 1 < count) {
++	    const auto* parentRenderObj = this->getScene ().getObject (chain[i + 1]->id);
++	    if (parentRenderObj != nullptr && parentRenderObj->is<CModel3D> ()) {
++		if (const auto boneMat = parentRenderObj->as<CModel3D> ()->getAttachmentMatrix (*obj->attachment)) {
++		    world = world * (*boneMat);
++		}
++	    }
++	}
++
++	glm::vec3 origin = obj->origin->value->getVec3 ();
++	glm::vec3 scale (1.0f);
++	glm::vec3 angles (0.0f);
++	if (obj->is<Model3D> ()) {
++	    const auto* m = obj->as<Model3D> ();
++	    scale = m->scale->value->getVec3 ();
++	    angles = m->angles->value->getVec3 ();
++	} else if (obj->is<Image> ()) {
++	    const auto* img = obj->as<Image> ();
++	    scale = img->scale->value->getVec3 ();
++	    angles = img->angles->value->getVec3 ();
++	} else {
++	    scale = obj->groupScale->value->getVec3 ();
++	    angles = obj->groupAngles->value->getVec3 ();
++	}
++
++	world = world * composeLocalTransform (origin, angles, scale);
++    }
++    return world;
++}
++
++void CModel3D::updateSkeleton (float timeSeconds) {
++    if (!this->m_asset || this->m_asset->bones.empty ()) {
++	return;
++    }
++
++    const auto& bones = this->m_asset->bones;
++    const size_t boneCount = bones.size ();
++    std::vector<glm::vec3> posePos (boneCount);
++    std::vector<glm::quat> poseRot (boneCount);
++    std::vector<glm::vec3> poseScale (boneCount);
++
++    for (size_t b = 0; b < boneCount; ++b) {
++	posePos[b] = bones[b].bindPos;
++	poseRot[b] = bones[b].bindRot;
++	poseScale[b] = bones[b].bindScale;
++    }
++
++    auto findAnim = [&] (int32_t animId) -> const ModelAnimation* {
++	for (const auto& a : this->m_asset->animations) {
++	    if (a.id == animId) return &a;
++	}
++	return nullptr;
++    };
++
++    auto applyAnimLayer = [&] (const ModelAnimation& anim, float rate, float blend, bool additive) {
++	if (blend <= 1e-4f || anim.frameCount == 0 || anim.boneTracks.empty ()) {
++	    return;
++	}
++	const float rawFrame = std::max (0.0f, timeSeconds * rate) * anim.fps;
++	const float maxFrame = static_cast<float> (anim.frameCount > 0 ? anim.frameCount - 1 : 0);
++	float frame = 0.0f;
++	if (anim.frameCount > 1) {
++	    if (anim.mode == "single") {
++		frame = std::clamp (rawFrame, 0.0f, maxFrame);
++	    } else if (anim.mode == "mirror") {
++		const float period = maxFrame * 2.0f;
++		float m = std::fmod (rawFrame, period);
++		if (m < 0.0f) m += period;
++		frame = (m <= maxFrame) ? m : (period - m);
++	    } else {
++		frame = std::fmod (rawFrame, static_cast<float> (anim.frameCount));
++		if (frame < 0.0f) frame += static_cast<float> (anim.frameCount);
++	    }
++	}
++
++	const size_t f0 = static_cast<size_t> (std::floor (frame)) % anim.frameCount;
++	const size_t f1 = (anim.mode == "single") ? std::min (f0 + 1, static_cast<size_t> (anim.frameCount - 1))
++						  : ((f0 + 1) % anim.frameCount);
++	const float frac = frame - std::floor (frame);
++	const float w = std::clamp (blend, 0.0f, 1.0f);
++
++	const size_t limit = std::min (boneCount, anim.boneTracks.size ());
++	for (size_t b = 0; b < limit; ++b) {
++	    const auto& track = anim.boneTracks[b];
++	    if (track.empty ()) continue;
++	    const auto& k0 = track[std::min (f0, track.size () - 1)];
++	    const auto& k1 = track[std::min (f1, track.size () - 1)];
++
++	    const glm::vec3 sPos = glm::mix (k0.pos, k1.pos, frac);
++	    const glm::quat sRot = glm::slerp (k0.rot, k1.rot, frac);
++	    const glm::vec3 sScale = glm::mix (k0.scale, k1.scale, frac);
++
++	    if (additive) {
++		posePos[b] += (sPos - bones[b].bindPos) * w;
++		const glm::quat delta = glm::normalize (sRot * glm::inverse (bones[b].bindRot));
++		poseRot[b] = glm::normalize (glm::slerp (glm::quat (1.0f, 0.0f, 0.0f, 0.0f), delta, w) * poseRot[b]);
++		poseScale[b] *= glm::mix (glm::vec3 (1.0f), sScale / glm::max (bones[b].bindScale, glm::vec3 (1e-4f)), w);
++	    } else {
++		posePos[b] = glm::mix (posePos[b], sPos, w);
++		poseRot[b] = glm::slerp (poseRot[b], sRot, w);
++		poseScale[b] = glm::mix (poseScale[b], sScale, w);
++	    }
++	}
++    };
++
++    bool appliedAnyLayer = false;
++    for (const auto& layer : this->m_model.animationLayers) {
++	if (!layer || !layer->visible || !layer->visible->value->getBool ()) continue;
++	const float blend = layer->blend ? layer->blend->value->getFloat () : 1.0f;
++	const float rate = layer->rate ? layer->rate->value->getFloat () : 1.0f;
++	const int32_t animId = layer->animation ? layer->animation->value->getInt () : -1;
++	if (const auto* anim = findAnim (animId)) {
++	    applyAnimLayer (*anim, rate, blend, layer->additive);
++	    appliedAnyLayer = true;
++	}
++    }
++
++    if (!appliedAnyLayer && !this->m_asset->animations.empty ()) {
++	applyAnimLayer (this->m_asset->animations.front (), 1.0f, 1.0f, false);
++    }
++
++    std::vector<glm::mat4> localPose (boneCount);
++    for (size_t b = 0; b < boneCount; ++b) {
++	localPose[b] = glm::translate (glm::mat4 (1.0f), posePos[b]) * glm::mat4_cast (poseRot[b])
++	    * glm::scale (glm::mat4 (1.0f), poseScale[b]);
++    }
++
++    std::vector<uint8_t> resolved (boneCount, 0);
++    auto resolveWorld = [&] (auto&& self, size_t idx, int depth) -> glm::mat4 {
++	if (resolved[idx] == 2) return this->m_boneWorldMatrices[idx];
++	if (resolved[idx] == 1 || depth > 64) return localPose[idx];
++	resolved[idx] = 1;
++	glm::mat4 w = localPose[idx];
++	const int32_t p = bones[idx].parent;
++	if (p >= 0 && static_cast<size_t> (p) < boneCount && static_cast<size_t> (p) != idx) {
++	    w = self (self, static_cast<size_t> (p), depth + 1) * w;
++	}
++	this->m_boneWorldMatrices[idx] = w;
++	resolved[idx] = 2;
++	return w;
++    };
++
++    for (size_t b = 0; b < boneCount; ++b) {
++	const glm::mat4 w = resolveWorld (resolveWorld, b, 0);
++	this->m_skinMatrices[b] = w * bones[b].invBindWorldMatrix;
++    }
++}
++
++void CModel3D::updateSkinnedBuffers () {
++    const size_t boneCount = this->m_skinMatrices.size ();
++    for (size_t i = 0; i < this->m_asset->submeshes.size (); ++i) {
++	const auto& sub = this->m_asset->submeshes[i];
++	if (!sub.skinned || i >= this->m_skinnedSubmeshes.size ()) continue;
++	auto& sk = this->m_skinnedSubmeshes[i];
++	const size_t vcount = sub.positions.size ();
++
++	for (size_t v = 0; v < vcount; ++v) {
++	    glm::vec3 pos (0.0f);
++	    glm::vec3 nrm (0.0f);
++	    float totalW = 0.0f;
++
++	    const glm::uvec4& bi = sub.boneIndices[v];
++	    const glm::vec4& bw = sub.boneWeights[v];
++	    const uint32_t ids[4] = { bi.x, bi.y, bi.z, bi.w };
++	    const float ws[4] = { bw.x, bw.y, bw.z, bw.w };
++
++	    for (int k = 0; k < 4; ++k) {
++		if (ws[k] <= 1e-5f || ids[k] >= boneCount) continue;
++		const glm::mat4& m = this->m_skinMatrices[ids[k]];
++		pos += glm::vec3 (m * glm::vec4 (sub.positions[v], 1.0f)) * ws[k];
++		nrm += (glm::mat3 (m) * sub.normals[v]) * ws[k];
++		totalW += ws[k];
++	    }
++
++	    if (totalW <= 1e-5f) {
++		pos = sub.positions[v];
++		nrm = sub.normals[v];
++	    } else {
++		const float invW = 1.0f / totalW;
++		pos *= invW;
++		nrm = (glm::length (nrm) > 1e-5f) ? glm::normalize (nrm) : sub.normals[v];
++	    }
++
++	    sk.scratchVerts[v * 8 + 0] = pos.x;
++	    sk.scratchVerts[v * 8 + 1] = pos.y;
++	    sk.scratchVerts[v * 8 + 2] = pos.z;
++	    sk.scratchVerts[v * 8 + 3] = nrm.x;
++	    sk.scratchVerts[v * 8 + 4] = nrm.y;
++	    sk.scratchVerts[v * 8 + 5] = nrm.z;
++	    sk.scratchVerts[v * 8 + 6] = sub.uvs[v].x;
++	    sk.scratchVerts[v * 8 + 7] = sub.uvs[v].y;
++	}
++
++	glBindBuffer (GL_ARRAY_BUFFER, sk.vbo);
++	glBufferSubData (
++	    GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr> (sk.scratchVerts.size () * sizeof (float)),
++	    sk.scratchVerts.data ()
++	);
++    }
++}
++
++void CModel3D::render () {
++    if (!this->m_valid || !this->m_asset || g_shaderState.program == 0) {
++	return;
++    }
++    if (!this->isVisibleWithAncestors ()) {
++	return;
++    }
++
++    // Advance skeletal animation once per frame time
++    if (this->m_asset->hasAnySkinned && std::abs (g_Time - this->m_lastAnimTime) > 1e-5f) {
++	this->m_lastAnimTime = g_Time;
++	this->updateSkeleton (g_Time);
++	this->updateSkinnedBuffers ();
++    } else if (!this->m_asset->bones.empty () && std::abs (g_Time - this->m_lastAnimTime) > 1e-5f) {
++	this->m_lastAnimTime = g_Time;
++	this->updateSkeleton (g_Time);
++    }
++
++    const auto& camera = this->getScene ().getCamera ();
++    glm::mat4 modelMat = this->resolveWorldMatrix ();
++    glm::mat4 viewMat (1.0f);
++    glm::mat4 projMat (1.0f);
++    glm::vec3 eyePos (0.0f, 0.0f, 10.0f);
++    bool flipWinding = true;
++
++    if (camera.is3DScene ()) {
++	projMat = camera.getPerspectiveProjection ();
++	// Scene FBO is presented with vflip=true on Wayland/GLFW, so flip clip Y to keep +Y at screen top.
++	projMat[1][1] = -projMat[1][1];
++	viewMat = camera.getPerspectiveLookAt ();
++	eyePos = camera.getEye ();
++	flipWinding = true;
++    } else {
++	// 3D model placed inside a 2D orthographic scene (e.g. Nintendo 64 overlay).
++	const float sw = camera.getWidth ();
++	const float sh = camera.getHeight ();
++	projMat = glm::ortho (-sw * 0.5f, sw * 0.5f, -sh * 0.5f, sh * 0.5f, -10000.0f, 10000.0f);
++	// Convert model origin from WE Y-up [0..sw, 0..sh] to vflip-aware GL coords matching CImage/CText.
++	glm::vec3 origin = this->m_model.origin->value->getVec3 ();
++	glm::vec3 scale = this->m_model.scale->value->getVec3 ();
++	glm::vec3 angles = this->m_model.angles->value->getVec3 ();
++	modelMat = glm::translate (glm::mat4 (1.0f), glm::vec3 (origin.x - sw * 0.5f, sh * 0.5f - origin.y, origin.z));
++	modelMat = glm::scale (modelMat, glm::vec3 (1.0f, -1.0f, 1.0f));
++	if (angles.z != 0.0f) modelMat = glm::rotate (modelMat, angles.z, glm::vec3 (0.0f, 0.0f, 1.0f));
++	if (angles.y != 0.0f) modelMat = glm::rotate (modelMat, angles.y, glm::vec3 (0.0f, 1.0f, 0.0f));
++	if (angles.x != 0.0f) modelMat = glm::rotate (modelMat, angles.x, glm::vec3 (1.0f, 0.0f, 0.0f));
++	modelMat = glm::scale (modelMat, scale);
++	eyePos = glm::vec3 (0.0f, 0.0f, 1000.0f);
++	flipWinding = true;
++    }
++
++    const glm::mat4 mvp = projMat * viewMat * modelMat;
++    const glm::mat3 normalMat = glm::transpose (glm::inverse (glm::mat3 (modelMat)));
++
++    // Collect up to 4 dynamic lights from scene
++    glm::vec3 lightPositions[4] {};
++    glm::vec3 lightColors[4] {};
++    float lightRadii[4] {};
++    int lightCount = 0;
++
++    for (const auto& obj : this->getScene ().getScene ().objects) {
++	if (lightCount >= 4 || !obj || !obj->is<Light> ()) continue;
++	const auto* lt = obj->as<Light> ();
++	if (!lt->visible || !lt->visible->value->getBool ()) continue;
++
++	glm::vec3 lpos = lt->origin->value->getVec3 ();
++	if (lt->parent.has_value ()) {
++	    const auto* parentObj = this->getScene ().getObject (lt->parent.value ());
++	    if (parentObj != nullptr && parentObj->is<CModel3D> ()) {
++		glm::mat4 pm = parentObj->as<CModel3D> ()->resolveWorldMatrix ();
++		if (lt->attachment.has_value ()) {
++		    if (const auto bm = parentObj->as<CModel3D> ()->getAttachmentMatrix (*lt->attachment)) {
++			pm = pm * (*bm);
++		    }
++		}
++		lpos = glm::vec3 (pm * glm::vec4 (lpos, 1.0f));
++	    }
++	}
++	const float intensity = lt->intensity ? lt->intensity->value->getFloat () : 1.0f;
++	const glm::vec3 col = lt->color ? lt->color->value->getVec3 () : glm::vec3 (1.0f);
++	const float radius = lt->radius ? lt->radius->value->getFloat () : 10.0f;
++	if (intensity <= 1e-4f || radius <= 1e-4f) continue;
++
++	lightPositions[lightCount] = lpos;
++	lightColors[lightCount] = col * std::min (intensity, 8.0f) * 0.22f;
++	lightRadii[lightCount] = radius;
++	++lightCount;
++    }
++
++    const auto& sceneColors = this->getScene ().getScene ().colors;
++    const glm::vec3 ambient = sceneColors.ambient ? sceneColors.ambient->value->getVec3 () : glm::vec3 (0.25f);
++    const glm::vec3 skylight = sceneColors.skylight ? sceneColors.skylight->value->getVec3 () : glm::vec3 (0.5f);
++    const glm::vec4 objColor = this->m_model.color->value->getVec4 ();
++    const float objAlpha = this->m_model.alpha->value->getFloat ();
++
++    glUseProgram (g_shaderState.program);
++    glUniformMatrix4fv (g_shaderState.uMVP, 1, GL_FALSE, glm::value_ptr (mvp));
++    glUniformMatrix4fv (g_shaderState.uModel, 1, GL_FALSE, glm::value_ptr (modelMat));
++    glUniformMatrix3fv (g_shaderState.uNormalMat, 1, GL_FALSE, glm::value_ptr (normalMat));
++    glUniform3fv (g_shaderState.uAmbient, 1, glm::value_ptr (ambient));
++    glUniform3fv (g_shaderState.uSkylight, 1, glm::value_ptr (skylight));
++    glUniform3fv (g_shaderState.uEyePos, 1, glm::value_ptr (eyePos));
++    glUniform1i (g_shaderState.uLightCount, lightCount);
++    if (lightCount > 0) {
++	glUniform3fv (g_shaderState.uLightPos, lightCount, glm::value_ptr (lightPositions[0]));
++	glUniform3fv (g_shaderState.uLightColor, lightCount, glm::value_ptr (lightColors[0]));
++	glUniform1fv (g_shaderState.uLightRadius, lightCount, lightRadii);
++    }
++
++    glFrontFace (flipWinding ? GL_CW : GL_CCW);
++    glDepthFunc (GL_LEQUAL);
++
++    for (size_t i = 0; i < this->m_asset->submeshes.size (); ++i) {
++	const auto& sub = this->m_asset->submeshes[i];
++	if (sub.indices.empty ()) continue;
++
++	const auto& mat = sub.material;
++	const glm::vec4 finalColor = {
++	    objColor.r * mat.color.r,
++	    objColor.g * mat.color.g,
++	    objColor.b * mat.color.b,
++	    objColor.a * mat.color.a * objAlpha,
++	};
++	glUniform4fv (g_shaderState.uColor, 1, glm::value_ptr (finalColor));
++	glUniform1f (g_shaderState.uAlphaCutoff, mat.alphaToCoverage ? 0.35f : 0.0f);
++	glUniform1i (g_shaderState.uUnlit, mat.unlit ? 1 : 0);
++
++	std::shared_ptr<const WallpaperEngine::Render::TextureProvider> tex = mat.albedo;
++	if (tex == nullptr && !mat.albedoName.empty () && mat.albedoName.rfind ("_rt_", 0) == 0) {
++	    constexpr const char* kCompPrefix = "_rt_imageLayerComposite_";
++	    if (mat.albedoName.rfind (kCompPrefix, 0) == 0) {
++		const size_t idStart = std::strlen (kCompPrefix);
++		const size_t idEnd = mat.albedoName.find ('_', idStart);
++		if (idEnd != std::string::npos) {
++		    try {
++			const int imgId = std::stoi (mat.albedoName.substr (idStart, idEnd - idStart));
++			if (const auto* imgObj = this->getScene ().getObject (imgId);
++			    imgObj != nullptr && imgObj->is<CImage> ()) {
++			    tex = imgObj->as<CImage> ()->getCompositeOutput ();
++			}
++		    } catch (const std::exception&) { }
++		}
++	    }
++	    if (tex == nullptr) {
++		tex = this->getScene ().find (mat.albedoName);
++	    }
++	}
++	if (tex != nullptr) {
++	    glActiveTexture (GL_TEXTURE0);
++	    glBindTexture (GL_TEXTURE_2D, tex->getTextureID (0));
++	    glUniform1i (g_shaderState.uAlbedo, 0);
++	    glUniform1i (g_shaderState.uHasTexture, 1);
++	} else {
++	    glUniform1i (g_shaderState.uHasTexture, 0);
++	}
++
++	if (mat.depthTest) {
++	    glEnable (GL_DEPTH_TEST);
++	} else {
++	    glDisable (GL_DEPTH_TEST);
++	}
++	glDepthMask (mat.depthWrite ? GL_TRUE : GL_FALSE);
++
++	if (mat.doubleSided) {
++	    glDisable (GL_CULL_FACE);
++	} else {
++	    glEnable (GL_CULL_FACE);
++	    glCullFace (GL_BACK);
++	}
++
++	if (mat.additive) {
++	    glEnable (GL_BLEND);
++	    glBlendFunc (GL_SRC_ALPHA, GL_ONE);
++	} else if (mat.translucent) {
++	    glEnable (GL_BLEND);
++	    glBlendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++	} else {
++	    glDisable (GL_BLEND);
++	}
++
++	const GLuint vao = sub.skinned ? this->m_skinnedSubmeshes[i].vao : sub.staticVao;
++	glBindVertexArray (vao);
++	glDrawElements (GL_TRIANGLES, static_cast<GLsizei> (sub.indices.size ()), GL_UNSIGNED_SHORT, nullptr);
++    }
++
++    // Restore clean 2D GL state so subsequent CImage/CParticle/CText/bloom passes are unaffected
++    glBindVertexArray (0);
++    glDepthMask (GL_TRUE);
++    glDisable (GL_DEPTH_TEST);
++    glDisable (GL_CULL_FACE);
++    glFrontFace (GL_CCW);
++    glEnable (GL_BLEND);
++    glBlendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++}
+diff --git a/src/WallpaperEngine/Render/Objects/CModel3D.h b/src/WallpaperEngine/Render/Objects/CModel3D.h
+new file mode 100644
+index 0000000..d13cc56
+--- /dev/null
++++ b/src/WallpaperEngine/Render/Objects/CModel3D.h
+@@ -0,0 +1,55 @@
++#pragma once
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include <GL/glew.h>
++#include <glm/mat4x4.hpp>
++#include <glm/vec3.hpp>
++
++#include "WallpaperEngine/Render/CObject.h"
++#include "WallpaperEngine/Scripting/ScriptableObject.h"
++
++namespace WallpaperEngine::Render::Wallpapers {
++class CScene;
++}
++
++namespace WallpaperEngine::Render::Objects {
++using namespace WallpaperEngine::Data::Model;
++
++class CModel3D final : virtual public CObject, public Scripting::ScriptableObject {
++public:
++    struct ParsedAsset;
++
++    CModel3D (Wallpapers::CScene& scene, const Model3D& model);
++    ~CModel3D () override;
++
++    void setup () override;
++    void render () override;
++
++    [[nodiscard]] const Model3D& getModel3D () const { return this->m_model; }
++    [[nodiscard]] std::optional<glm::mat4> getAttachmentMatrix (const std::string& name) const;
++    [[nodiscard]] glm::mat4 resolveWorldMatrix () const;
++
++private:
++    struct SkinnedSubmeshGL {
++	GLuint vao = 0;
++	GLuint vbo = 0;
++	std::vector<float> scratchVerts;
++    };
++
++    void updateSkeleton (float timeSeconds);
++    void updateSkinnedBuffers ();
++    [[nodiscard]] bool isVisibleWithAncestors () const;
++
++    const Model3D& m_model;
++    std::shared_ptr<ParsedAsset> m_asset;
++    std::vector<SkinnedSubmeshGL> m_skinnedSubmeshes;
++    std::vector<glm::mat4> m_boneWorldMatrices;
++    std::vector<glm::mat4> m_skinMatrices;
++    float m_lastAnimTime = -1.0f;
++    bool m_valid = false;
++};
++} // namespace WallpaperEngine::Render::Objects
+diff --git a/src/WallpaperEngine/Render/Objects/CParticle.cpp b/src/WallpaperEngine/Render/Objects/CParticle.cpp
+index 444752a..c5a6c0d 100644
+--- a/src/WallpaperEngine/Render/Objects/CParticle.cpp
++++ b/src/WallpaperEngine/Render/Objects/CParticle.cpp
+@@ -1,4 +1,5 @@
+ #include "CParticle.h"
++#include "WallpaperEngine/Render/Objects/CModel3D.h"
+ 
+ #include "WallpaperEngine/Data/Model/Property.h"
+ #include "WallpaperEngine/Logging/Log.h"
+@@ -1829,6 +1830,54 @@ void CParticle::updateMatrices () {
+     glm::vec3 scale = m_particle.scale->value->getVec3 ();
+     glm::vec3 angles = m_particle.angles->value->getVec3 ();
+ 
++    if (getScene ().getCamera ().is3DScene ()) {
++	// Resolve full 3D parent + bone attachment hierarchy for 3D-scene particle systems.
++	glm::mat4 parentWorld (1.0f);
++	if (m_particle.parent.has_value ()) {
++	    const auto* parentObj = getScene ().getObject (m_particle.parent.value ());
++	    if (parentObj != nullptr && parentObj->is<CModel3D> ()) {
++		const auto* parentModel = parentObj->as<CModel3D> ();
++		parentWorld = parentModel->resolveWorldMatrix ();
++		if (m_particle.attachment.has_value ()) {
++		    if (const auto boneMat = parentModel->getAttachmentMatrix (*m_particle.attachment)) {
++			parentWorld = parentWorld * (*boneMat);
++		    }
++		}
++	    }
++	}
++
++	glm::vec3 origin = m_particle.origin->value->getVec3 ();
++	glm::mat4 local = glm::translate (glm::mat4 (1.0f), origin);
++	if (angles.z != 0.0f) local = glm::rotate (local, angles.z, glm::vec3 (0.0f, 0.0f, 1.0f));
++	if (angles.y != 0.0f) local = glm::rotate (local, angles.y, glm::vec3 (0.0f, 1.0f, 0.0f));
++	if (angles.x != 0.0f) local = glm::rotate (local, angles.x, glm::vec3 (1.0f, 0.0f, 0.0f));
++	local = glm::scale (local, scale);
++
++	m_modelMatrix = parentWorld * local;
++	m_modelMatrixInverse = glm::inverse (m_modelMatrix);
++
++	const auto& cam = getScene ().getCamera ();
++	glm::mat4 proj = cam.getPerspectiveProjection ();
++	proj[1][1] = -proj[1][1];
++	const glm::mat4& view = cam.getPerspectiveLookAt ();
++	m_viewProjectionMatrix = proj * view;
++	m_mvpMatrix = m_viewProjectionMatrix * m_modelMatrix;
++	m_mvpMatrixInverse = glm::inverse (m_mvpMatrix);
++	m_eyePosition = cam.getEye ();
++
++	const glm::vec3 camRight (view[0][0], view[1][0], view[2][0]);
++	const glm::vec3 camUp (view[0][1], view[1][1], view[2][1]);
++	const glm::vec3 camFwd (-view[0][2], -view[1][2], -view[2][2]);
++	m_orientationRight = camRight;
++	m_orientationUp = camUp;
++	m_orientationForward = camFwd;
++	m_viewRight = camRight;
++	m_viewUp = camUp;
++
++	this->updateParticleRenderVars ();
++	return;
++    }
++
+     m_modelMatrix = glm::mat4 (1.0f);
+     m_modelMatrix = glm::translate (m_modelMatrix, m_transformedOrigin);
+     this->applyParallaxToModelMatrix ();
+diff --git a/src/WallpaperEngine/Render/Wallpapers/CScene.cpp b/src/WallpaperEngine/Render/Wallpapers/CScene.cpp
+index 3e0d32d..a5099ef 100644
+--- a/src/WallpaperEngine/Render/Wallpapers/CScene.cpp
++++ b/src/WallpaperEngine/Render/Wallpapers/CScene.cpp
+@@ -1,4 +1,5 @@
+ #include "WallpaperEngine/Render/Objects/CImage.h"
++#include "WallpaperEngine/Render/Objects/CModel3D.h"
+ #include "WallpaperEngine/Render/Objects/CParticle.h"
+ #include "WallpaperEngine/Render/Objects/CSound.h"
+ #include "WallpaperEngine/Render/Objects/CText.h"
+@@ -37,41 +38,57 @@ CScene::CScene (
+     float width = scene->camera.projection.width;
+     float height = scene->camera.projection.height;
+ 
++    bool has3DModels = false;
++    for (const auto& object : scene->objects) {
++	if (object && object->is<Model3D> ()) {
++	    has3DModels = true;
++	    break;
++	}
++    }
++
+     // detect size if the orthogonal project is auto
+     if (scene->camera.projection.isAuto) {
+-	glm::vec2 maxExtent = { 0.0f, 0.0f };
++	if (has3DModels) {
++	    width = this->getContext ().getOutput ().getFullWidth ();
++	    height = this->getContext ().getOutput ().getFullHeight ();
++	} else {
++	    glm::vec2 maxExtent = { 0.0f, 0.0f };
+ 
+-	for (const auto& object : scene->objects) {
+-	    if (!object->is<Image> ()) {
+-		continue;
+-	    }
++	    for (const auto& object : scene->objects) {
++		if (!object->is<Image> ()) {
++		    continue;
++		}
+ 
+-	    const auto* image = object->as<Image> ();
+-	    if (!image->origin || !image->origin->value) {
+-		continue;
+-	    }
++		const auto* image = object->as<Image> ();
++		if (!image->origin || !image->origin->value) {
++		    continue;
++		}
+ 
+-	    const glm::vec3 origin = image->origin->value->getVec3 ();
+-	    const glm::vec2 halfSize = image->size / 2.0f;
++		const glm::vec3 origin = image->origin->value->getVec3 ();
++		const glm::vec2 halfSize = image->size / 2.0f;
+ 
+-	    maxExtent.x = glm::max (maxExtent.x, glm::abs (origin.x) + halfSize.x);
+-	    maxExtent.y = glm::max (maxExtent.y, glm::abs (origin.y) + halfSize.y);
+-	}
++		maxExtent.x = glm::max (maxExtent.x, glm::abs (origin.x) + halfSize.x);
++		maxExtent.y = glm::max (maxExtent.y, glm::abs (origin.y) + halfSize.y);
++	    }
+ 
+-	if (maxExtent.x > 0.0f && maxExtent.y > 0.0f) {
+-	    width = maxExtent.x * 2.0f;
+-	    height = maxExtent.y * 2.0f;
+-	} else {
+-	    width = this->getContext ().getOutput ().getFullWidth ();
+-	    height = this->getContext ().getOutput ().getFullHeight ();
+-	    sLog.debug ("Auto projection: falling back to screen resolution ", width, "x", height);
++	    if (maxExtent.x > 0.0f && maxExtent.y > 0.0f) {
++		width = maxExtent.x * 2.0f;
++		height = maxExtent.y * 2.0f;
++	    } else {
++		width = this->getContext ().getOutput ().getFullWidth ();
++		height = this->getContext ().getOutput ().getFullHeight ();
++		sLog.debug ("Auto projection: falling back to screen resolution ", width, "x", height);
++	    }
+ 	}
+     }
+ 
+     this->m_parallaxDisplacement = { 0, 0 };
+ 
+-    // TODO: CONVERSION
+-    this->m_camera->setOrthogonalProjection (width, height);
++    if (scene->camera.projection.isAuto && has3DModels) {
++	this->m_camera->setPerspectiveProjection (width, height);
++    } else {
++	this->m_camera->setOrthogonalProjection (width, height);
++    }
+ 
+     // setup framebuffers here as they're required for the scene setup
+     this->setupFramebuffers ();
+@@ -235,6 +252,19 @@ void CScene::collectAnimatedValues () {
+ 	    addIfAnimated (light->radius);
+ 	    addIfAnimated (light->angles);
+ 	    addIfAnimated (light->visible);
++	} else if (obj->is<Model3D> ()) {
++	    const auto* model = obj->as<Model3D> ();
++	    addIfAnimated (model->scale);
++	    addIfAnimated (model->angles);
++	    addIfAnimated (model->visible);
++	    addIfAnimated (model->alpha);
++	    addIfAnimated (model->color);
++	    for (const auto& layer : model->animationLayers) {
++		if (!layer) continue;
++		addIfAnimated (layer->rate);
++		addIfAnimated (layer->blend);
++		addIfAnimated (layer->visible);
++	    }
+ 	}
+     }
+ }
+@@ -303,6 +333,8 @@ Render::CObject* CScene::dispatchObjectType (const Object& object) {
+ 
+     if (object.is<Image> ()) {
+ 	renderObject = new Objects::CImage (*this, *object.as<Image> ());
++    } else if (object.is<Model3D> ()) {
++	renderObject = new Objects::CModel3D (*this, *object.as<Model3D> ());
+     } else if (object.is<Sound> ()) {
+ 	renderObject = new Objects::CSound (*this, *object.as<Sound> ());
+     } else if (object.is<Text> ()) {
+@@ -424,6 +456,7 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
+     // ensure we render over the whole framebuffer
+     glViewport (0, 0, this->m_sceneFBO->getRealWidth (), this->m_sceneFBO->getRealHeight ());
+ 
++    glDepthMask (GL_TRUE);
+     glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+ 
+     for (const auto& cur : this->m_objectsByRenderOrder) {
+diff --git a/src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp b/src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp
+index 0e8e202..16ee12f 100644
+--- a/src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp
++++ b/src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp
+@@ -111,16 +111,11 @@ template <int components> auto vector_get (JSContext* ctx, JSValue source) -> de
+ 	JSValue w = JS_GetPropertyStr (ctx, source, "w");
+ 
+ 	if (!JS_IsNumber (x) || !JS_IsNumber (y)) {
+-	    throw std::runtime_error ("Unsupported type conversion for VectorAdapter");
+-	}
+-
+-	// do not accept bigger vectors
+-	if (components <= 2 && JS_IsNumber (z)) {
+-	    throw std::runtime_error ("Unsupported type conversion for VectorAdapter");
+-	}
+-
+-	if (components <= 3 && JS_IsNumber (w)) {
+-	    throw std::runtime_error ("Unsupported type conversion for VectorAdapter");
++	    JS_FreeValue (ctx, x);
++	    JS_FreeValue (ctx, y);
++	    JS_FreeValue (ctx, z);
++	    JS_FreeValue (ctx, w);
++	    return vector_new<components> (0.0f);
+ 	}
+ 
+ 	double xVal = 0.0f, yVal = 0.0f, zVal = 0.0f, wVal = 0.0f;
+@@ -136,6 +131,11 @@ template <int components> auto vector_get (JSContext* ctx, JSValue source) -> de
+ 	    JS_ToFloat64 (ctx, &wVal, w);
+ 	}
+ 
++	JS_FreeValue (ctx, x);
++	JS_FreeValue (ctx, y);
++	JS_FreeValue (ctx, z);
++	JS_FreeValue (ctx, w);
++
+ 	if constexpr (components == 2) {
+ 	    return glm::vec2 (xVal, yVal);
+ 	} else if constexpr (components == 3) {
+@@ -145,7 +145,7 @@ template <int components> auto vector_get (JSContext* ctx, JSValue source) -> de
+ 	}
+     }
+ 
+-    throw std::runtime_error ("Unsupported type conversion for VectorAdapter");
++    return vector_new<components> (0.0f);
+ }
+ 
+ template auto vector_get<2> (JSContext* ctx, JSValue source) -> decltype (auto);
+-- 
+2.56.1
+

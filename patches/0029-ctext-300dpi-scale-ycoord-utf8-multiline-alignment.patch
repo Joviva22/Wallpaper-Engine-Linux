@@ -1,0 +1,714 @@
+From b8ca920c20b7bc1c123697539e963909a0e3e3a8 Mon Sep 17 00:00:00 2001
+From: joviva <joviva@localhost>
+Date: Sat, 12 Dec 2026 13:15:16 +0100
+Subject: [PATCH] Fix CText 300 DPI sizing, Y-up coordinates, UTF-8, multiline,
+ alignment, and text vector parsing
+
+---
+ .../Data/Parsers/DynamicValueParser.cpp       |  68 ++-
+ src/WallpaperEngine/Render/Objects/CText.cpp  | 448 +++++++++++++++---
+ src/WallpaperEngine/Render/Objects/CText.h    |   8 +-
+ 3 files changed, 437 insertions(+), 87 deletions(-)
+
+diff --git a/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp b/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
+index ce57e6e..adb89f5 100644
+--- a/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
+@@ -1,10 +1,48 @@
+ #include "DynamicValueParser.h"
+ 
++#include <cmath>
++#include <cstdlib>
++#include <vector>
++
+ #include "UserSettingParser.h"
+ #include "WallpaperEngine/Data/Model/DynamicValue.h"
+ 
+ using namespace WallpaperEngine::Data::Parsers;
+ 
++namespace {
++bool tryParseFloatVector (const std::string& str, std::vector<float>& out) {
++    out.clear ();
++    if (str.find ('\n') != std::string::npos || str.find ('\r') != std::string::npos) {
++	return false;
++    }
++
++    const char* p = str.c_str ();
++    while (*p != '\0') {
++	while (*p == ' ' || *p == '\t' || *p == ',') {
++	    ++p;
++	}
++	if (*p == '\0') {
++	    break;
++	}
++	char* end = nullptr;
++	const float v = std::strtof (p, &end);
++	if (end == p || !std::isfinite (v)) {
++	    return false;
++	}
++	if (*end != '\0' && *end != ' ' && *end != '\t' && *end != ',') {
++	    return false;
++	}
++	out.push_back (v);
++	if (out.size () > 4) {
++	    return false;
++	}
++	p = end;
++    }
++
++    return out.size () >= 2 && out.size () <= 4;
++}
++} // namespace
++
+ DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Properties& properties, bool expectColor) {
+     auto value = std::make_unique<DynamicValue> ();
+     auto valueIt = data;
+@@ -28,15 +66,31 @@ DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Propert
+ 	    value->update (Builders::ColorBuilder::parse (valueIt), DynamicValue::UpdateSource::Initialization);
+ 	} else {
+ 	    std::string str = valueIt;
+-	    int size = Builders::VectorBuilder::preparseSize (str);
+-
+-	    if (size == 1) {
++	    std::vector<float> vecComponents;
++
++	    if (tryParseFloatVector (str, vecComponents)) {
++		if (vecComponents.size () == 2) {
++		    value->update (
++			glm::vec2 (vecComponents[0], vecComponents[1]), DynamicValue::UpdateSource::Initialization
++		    );
++		} else if (vecComponents.size () == 3) {
++		    value->update (
++			glm::vec3 (vecComponents[0], vecComponents[1], vecComponents[2]),
++			DynamicValue::UpdateSource::Initialization
++		    );
++		} else {
++		    value->update (
++			glm::vec4 (vecComponents[0], vecComponents[1], vecComponents[2], vecComponents[3]),
++			DynamicValue::UpdateSource::Initialization
++		    );
++		}
++	    } else {
+ 		// scalar? text value?
+ 		std::size_t parsed = 0;
+ 		try {
+ 		    float f = std::stof (str, &parsed);
+ 
+-		    if (parsed == str.size ()) {
++		    if (parsed == str.size () && std::isfinite (f)) {
+ 			value->update (f, DynamicValue::UpdateSource::Initialization);
+ 		    } else {
+ 			value->update (str, DynamicValue::UpdateSource::Initialization);
+@@ -44,12 +98,6 @@ DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Propert
+ 		} catch (const std::exception&) {
+ 		    value->update (str, DynamicValue::UpdateSource::Initialization);
+ 		}
+-	    } else if (size == 2) {
+-		value->update (static_cast<glm::vec2> (valueIt), DynamicValue::UpdateSource::Initialization);
+-	    } else if (size == 3) {
+-		value->update (static_cast<glm::vec3> (valueIt), DynamicValue::UpdateSource::Initialization);
+-	    } else {
+-		value->update (static_cast<glm::vec4> (valueIt), DynamicValue::UpdateSource::Initialization);
+ 	    }
+ 	}
+     } else if (valueIt.is_number_integer ()) {
+diff --git a/src/WallpaperEngine/Render/Objects/CText.cpp b/src/WallpaperEngine/Render/Objects/CText.cpp
+index 530066c..041efce 100644
+--- a/src/WallpaperEngine/Render/Objects/CText.cpp
++++ b/src/WallpaperEngine/Render/Objects/CText.cpp
+@@ -1,6 +1,9 @@
+ #include "CText.h"
+ 
++#include <algorithm>
++#include <cctype>
+ #include <cmath>
++#include <cstdint>
+ #include <filesystem>
+ #include <vector>
+ 
+@@ -21,17 +24,92 @@
+ using namespace WallpaperEngine::Render::Objects;
+ 
+ namespace {
+-// TODO: Phase 2 – load font from wallpaper's materials/fonts/ using AssetLocator
+-// Phase 1 uses a system font instead of the font shipped by the wallpaper.
+-// Wallpaper Engine bundles .ttf files in `materials/fonts/`; wiring those in
+-// is deferred to Phase 2 along with dynamic/scripted text.
+-const std::vector<std::string> kFontCandidates = {
++constexpr float kPointsToPixels = 300.0f / 72.0f; // Wallpaper Engine rasterizes text pointsize at 300 DPI
++constexpr int kMaxTextureDim = 4096;
++
++const std::vector<std::string> kSansFontCandidates = {
+     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+     "/usr/share/fonts/TTF/DejaVuSans.ttf",
+     "/usr/share/fonts/dejavu/DejaVuSans.ttf",
++    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
++    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
++};
++
++const std::vector<std::string> kMonoFontCandidates = {
++    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
++    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
++    "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
++    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
++    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
++};
++
++const std::vector<std::string> kSerifFontCandidates = {
++    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
++    "/usr/share/fonts/TTF/DejaVuSerif.ttf",
++    "/usr/share/fonts/dejavu/DejaVuSerif.ttf",
++    "/usr/share/fonts/noto/NotoSerif-Regular.ttf",
++    "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
++    "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
++};
++
++const std::vector<std::string> kFallbackFontCandidates = {
++    "/usr/share/fonts/TTF/DejaVuSans.ttf",
++    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
++    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
++    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
++    "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
++    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
++    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+ };
+ 
++std::string toLowerAscii (std::string value) {
++    for (char& c : value) {
++	c = static_cast<char> (std::tolower (static_cast<unsigned char> (c)));
++    }
++    return value;
++}
++
++std::vector<uint32_t> decodeUtf8 (const std::string& text) {
++    std::vector<uint32_t> out;
++    out.reserve (text.size ());
++    const auto* bytes = reinterpret_cast<const uint8_t*> (text.data ());
++    const size_t len = text.size ();
++    size_t i = 0;
++
++    while (i < len) {
++	uint32_t cp = 0;
++	const uint8_t b0 = bytes[i];
++	if (b0 < 0x80) {
++	    cp = b0;
++	    ++i;
++	} else if ((b0 & 0xE0) == 0xC0 && i + 1 < len && (bytes[i + 1] & 0xC0) == 0x80) {
++	    cp = ((b0 & 0x1Fu) << 6) | (bytes[i + 1] & 0x3Fu);
++	    i += 2;
++	} else if ((b0 & 0xF0) == 0xE0 && i + 2 < len && (bytes[i + 1] & 0xC0) == 0x80
++		   && (bytes[i + 2] & 0xC0) == 0x80) {
++	    cp = ((b0 & 0x0Fu) << 12) | ((bytes[i + 1] & 0x3Fu) << 6) | (bytes[i + 2] & 0x3Fu);
++	    i += 3;
++	} else if ((b0 & 0xF8) == 0xF0 && i + 3 < len && (bytes[i + 1] & 0xC0) == 0x80
++		   && (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80) {
++	    cp = ((b0 & 0x07u) << 18) | ((bytes[i + 1] & 0x3Fu) << 12) | ((bytes[i + 2] & 0x3Fu) << 6)
++		| (bytes[i + 3] & 0x3Fu);
++	    i += 4;
++	} else {
++	    ++i;
++	    continue;
++	}
++
++	// Skip CR, variation selectors, BOM, and zero-width formatters so they never render as tofu boxes.
++	if (cp == '\r' || cp == 0xFE0Eu || cp == 0xFE0Fu || cp == 0xFEFFu || (cp >= 0x200Bu && cp <= 0x200Du)) {
++	    continue;
++	}
++	out.push_back (cp);
++    }
++
++    return out;
++}
++
+ const char* kVertexShader = R"glsl(
+ #version 330 core
+ layout(location = 0) in vec2 aPos;
+@@ -167,6 +245,12 @@ CText::~CText () {
+     if (m_texture != 0) {
+ 	glDeleteTextures (1, &m_texture);
+     }
++    for (FT_Face face : m_fallbackFaces) {
++	if (face != nullptr) {
++	    FT_Done_Face (face);
++	}
++    }
++    m_fallbackFaces.clear ();
+     if (m_ftFace != nullptr) {
+ 	FT_Done_Face (m_ftFace);
+     }
+@@ -192,8 +276,8 @@ void CText::setup () {
+ 	return;
+     }
+ 
+-    m_lastPixelSize = computeEffectivePixelSize ();
+-    FT_Set_Pixel_Sizes (m_ftFace, 0, static_cast<FT_UInt> (m_lastPixelSize));
++    computeRasterParams (m_lastPixelSize, m_lastRasterScale);
++    setAllFacePixelSizes (m_lastPixelSize);
+ 
+     buildShader ();
+     // Scripted text may have an empty placeholder; use a single space so the
+@@ -248,12 +332,29 @@ bool CText::loadEmbeddedFont () {
+ }
+ 
+ bool CText::loadSystemFont () {
+-    std::string fontPath;
+-    for (const auto& candidate : kFontCandidates) {
+-	if (std::filesystem::exists (candidate)) {
+-	    fontPath = candidate;
+-	    break;
++    const std::string lowerFont = toLowerAscii (m_text.font);
++    const std::vector<std::string>* preferred = &kSansFontCandidates;
++
++    if (lowerFont.find ("consolas") != std::string::npos || lowerFont.find ("courier") != std::string::npos
++	|| lowerFont.find ("mono") != std::string::npos || lowerFont.find ("lucida") != std::string::npos) {
++	preferred = &kMonoFontCandidates;
++    } else if (lowerFont.find ("cambria") != std::string::npos || lowerFont.find ("times") != std::string::npos
++	       || lowerFont.find ("georgia") != std::string::npos || lowerFont.find ("serif") != std::string::npos) {
++	preferred = &kSerifFontCandidates;
++    }
++
++    auto findFirst = [] (const std::vector<std::string>& list) -> std::string {
++	for (const auto& candidate : list) {
++	    if (std::filesystem::exists (candidate)) {
++		return candidate;
++	    }
+ 	}
++	return {};
++    };
++
++    std::string fontPath = findFirst (*preferred);
++    if (fontPath.empty () && preferred != &kSansFontCandidates) {
++	fontPath = findFirst (kSansFontCandidates);
+     }
+     if (fontPath.empty ()) {
+ 	sLog.error ("CText: no usable system font found");
+@@ -266,16 +367,80 @@ bool CText::loadSystemFont () {
+     return true;
+ }
+ 
+-unsigned int CText::computeEffectivePixelSize () const {
+-    // WE text objects often come with scale ~0.09 that, combined with a modest
+-    // pointsize, would rasterize glyphs to ~2px on screen (invisible). Rasterize
+-    // at higher resolution so that after the model scale is applied in render()
+-    // the on-screen size matches the intended pointsize.
+-    const glm::vec3 initialScale
+-	= m_text.scale->value->getVec3 () * resolveParentTransform (getScene (), m_text).scale;
+-    const float avgScale = (initialScale.x + initialScale.y) * 0.5f;
+-    const float compensate = (avgScale > 0.0f && avgScale < 1.0f) ? std::min (1.0f / avgScale, 32.0f) : 1.0f;
+-    return std::max<unsigned int> (1u, static_cast<unsigned int> (m_text.pointSize->value->getFloat () * compensate));
++void CText::ensureFallbackFaces () {
++    if (m_fallbackLoaded || m_ftLibrary == nullptr) {
++	return;
++    }
++    m_fallbackLoaded = true;
++
++    std::vector<std::string> loadedPaths;
++    for (const auto& candidate : kFallbackFontCandidates) {
++	if (!std::filesystem::exists (candidate)) {
++	    continue;
++	}
++	std::error_code ec;
++	const std::string canonical = std::filesystem::weakly_canonical (candidate, ec).string ();
++	if (std::find (loadedPaths.begin (), loadedPaths.end (), canonical) != loadedPaths.end ()) {
++	    continue;
++	}
++	FT_Face face = nullptr;
++	if (FT_New_Face (m_ftLibrary, candidate.c_str (), 0, &face) == 0 && face != nullptr) {
++	    if (m_lastPixelSize > 0) {
++		FT_Set_Pixel_Sizes (face, 0, static_cast<FT_UInt> (m_lastPixelSize));
++	    }
++	    m_fallbackFaces.push_back (face);
++	    loadedPaths.push_back (canonical);
++	}
++    }
++}
++
++void CText::setAllFacePixelSizes (unsigned int pixelSize) {
++    const auto ftSize = static_cast<FT_UInt> (std::max (1u, pixelSize));
++    if (m_ftFace != nullptr) {
++	FT_Set_Pixel_Sizes (m_ftFace, 0, ftSize);
++    }
++    for (FT_Face face : m_fallbackFaces) {
++	if (face != nullptr) {
++	    FT_Set_Pixel_Sizes (face, 0, ftSize);
++	}
++    }
++}
++
++FT_Face CText::resolveFaceForCodepoint (uint32_t codepoint) {
++    if (m_ftFace != nullptr && FT_Get_Char_Index (m_ftFace, static_cast<FT_ULong> (codepoint)) != 0) {
++	return m_ftFace;
++    }
++    ensureFallbackFaces ();
++    for (FT_Face face : m_fallbackFaces) {
++	if (face != nullptr && FT_Get_Char_Index (face, static_cast<FT_ULong> (codepoint)) != 0) {
++	    return face;
++	}
++    }
++    return m_ftFace;
++}
++
++void CText::computeRasterParams (unsigned int& outRasterPx, float& outRasterScale) const {
++    const float pointSize = std::max (1.0f, m_text.pointSize->value->getFloat ());
++    const float basePx = pointSize * kPointsToPixels;
++
++    glm::vec3 worldScale = m_text.scale->value->getVec3 ();
++    if (m_text.parent.has_value ()) {
++	worldScale *= resolveParentTransform (getScene (), m_text).scale;
++    }
++    const float maxScale = std::max (std::abs (worldScale.x), std::abs (worldScale.y));
++
++    // Oversample in discrete steps when scaled > 1.0 so text stays crisp without
++    // re-rasterizing every frame during subtle scale animations.
++    float oversample = 1.0f;
++    if (maxScale > 2.5f) {
++	oversample = 3.0f;
++    } else if (maxScale > 1.25f) {
++	oversample = 2.0f;
++    }
++
++    const float clampedPx = std::clamp (basePx * oversample, 8.0f, 384.0f);
++    outRasterPx = static_cast<unsigned int> (std::lround (clampedPx));
++    outRasterScale = static_cast<float> (outRasterPx) / basePx;
+ }
+ 
+ void CText::initScriptLayer () {
+@@ -295,54 +460,158 @@ void CText::initScriptLayer () {
+ }
+ 
+ void CText::rebuildTextureFrom (const std::string& text) {
+-    // Two-pass rasterization: first measure the bounding box, then rasterize
+-    // every glyph into a single grayscale bitmap. Phase 1 renders one line —
+-    // multi-line wrapping, alignment, and padding come with Phase 2.
+-    //
+-    // Safe to call repeatedly: GL handles (texture, VAO, VBO) are reused when
+-    // already allocated, so dynamic/scripted text can regenerate the glyph
+-    // bitmap every time the rendered string changes without leaking.
+-    FT_GlyphSlot slot = m_ftFace->glyph;
+-
+-    int penX = 0;
++    // Two-pass multiline UTF-8 rasterizer with kerning, fallback fonts, and alignment.
++    // GL handles (texture, VAO, VBO) are reused across updates so dynamic text never leaks.
++    const std::vector<uint32_t> codepoints = decodeUtf8 (text);
++
++    struct LineMetrics {
++	std::vector<uint32_t> chars;
++	int leftPad = 0;
++	int width = 0;
++	int ascent = 0;
++	int descent = 0;
++    };
++
++    std::vector<LineMetrics> lines (1);
++    for (uint32_t cp : codepoints) {
++	if (cp == '\n') {
++	    lines.emplace_back ();
++	} else {
++	    lines.back ().chars.push_back (cp);
++	}
++    }
++
++    int maxLineWidth = 1;
+     int maxAscent = 0;
+     int maxDescent = 0;
+ 
+-    for (unsigned char c : text) {
+-	if (FT_Load_Char (m_ftFace, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
+-	    continue;
++    for (auto& line : lines) {
++	int penX = 0;
++	int minX = 0;
++	int maxX = 0;
++	FT_Face prevFace = nullptr;
++	FT_UInt prevGlyph = 0;
++
++	for (uint32_t cp : line.chars) {
++	    FT_Face face = resolveFaceForCodepoint (cp);
++	    if (face == nullptr) {
++		continue;
++	    }
++	    const FT_UInt glyphIndex = FT_Get_Char_Index (face, static_cast<FT_ULong> (cp));
++	    if (prevFace == face && prevGlyph != 0 && glyphIndex != 0 && FT_HAS_KERNING (face)) {
++		FT_Vector delta {};
++		if (FT_Get_Kerning (face, prevGlyph, glyphIndex, FT_KERNING_DEFAULT, &delta) == 0) {
++		    penX += static_cast<int> (delta.x >> 6);
++		}
++	    }
++	    if (FT_Load_Glyph (face, glyphIndex, FT_LOAD_RENDER) != 0) {
++		prevFace = nullptr;
++		prevGlyph = 0;
++		continue;
++	    }
++
++	    FT_GlyphSlot slot = face->glyph;
++	    const int glyphLeft = penX + slot->bitmap_left;
++	    const int glyphRight = glyphLeft + static_cast<int> (slot->bitmap.width);
++	    minX = std::min (minX, glyphLeft);
++	    maxX = std::max (maxX, glyphRight);
++	    penX += static_cast<int> (slot->advance.x >> 6);
++	    maxX = std::max (maxX, penX);
++
++	    line.ascent = std::max (line.ascent, slot->bitmap_top);
++	    line.descent = std::max (line.descent, static_cast<int> (slot->bitmap.rows) - slot->bitmap_top);
++
++	    prevFace = face;
++	    prevGlyph = glyphIndex;
+ 	}
+-	penX += slot->advance.x >> 6;
+-	maxAscent = std::max (maxAscent, slot->bitmap_top);
+-	maxDescent = std::max (maxDescent, static_cast<int> (slot->bitmap.rows) - slot->bitmap_top);
++
++	line.leftPad = std::max (0, -minX);
++	line.width = std::max (0, maxX + line.leftPad);
++	maxLineWidth = std::max (maxLineWidth, line.width);
++	maxAscent = std::max (maxAscent, line.ascent);
++	maxDescent = std::max (maxDescent, line.descent);
++    }
++
++    int fontAscent = static_cast<int> (m_ftFace->size->metrics.ascender >> 6);
++    int fontDescent = std::max (0, -static_cast<int> (m_ftFace->size->metrics.descender >> 6));
++    int lineHeight = static_cast<int> (m_ftFace->size->metrics.height >> 6);
++
++    if (fontAscent <= 0) {
++	fontAscent = std::max (maxAscent, static_cast<int> (m_lastPixelSize));
++    }
++    if (lineHeight <= 0) {
++	lineHeight = std::max (1, static_cast<int> (std::lround (static_cast<float> (m_lastPixelSize) * 1.2f)));
+     }
++    lineHeight = std::max (lineHeight, maxAscent + maxDescent);
+ 
+-    const int width = std::max (1, penX);
+-    const int height = std::max (1, maxAscent + maxDescent);
++    const int firstBaseline = std::max (lines.front ().ascent, fontAscent);
++    const int lastDescent = std::max (lines.back ().descent, fontDescent);
++
++    const int width = std::clamp (maxLineWidth, 1, kMaxTextureDim);
++    const int height = std::clamp (
++	firstBaseline + static_cast<int> (lines.size () - 1) * lineHeight + lastDescent, 1, kMaxTextureDim
++    );
+     std::vector<uint8_t> pixels (static_cast<size_t> (width) * height, 0);
+ 
+-    penX = 0;
+-    for (unsigned char c : text) {
+-	if (FT_Load_Char (m_ftFace, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
+-	    continue;
++    const std::string hAlign = toLowerAscii (m_text.alignment);
++
++    for (size_t lineIdx = 0; lineIdx < lines.size (); ++lineIdx) {
++	const auto& line = lines[lineIdx];
++	int alignOffsetX = 0;
++	if (hAlign == "right") {
++	    alignOffsetX = width - line.width;
++	} else if (hAlign != "left") {
++	    alignOffsetX = (width - line.width) / 2;
+ 	}
+ 
+-	const auto& bmp = slot->bitmap;
+-	const int originX = penX + slot->bitmap_left;
+-	const int originY = maxAscent - slot->bitmap_top;
++	const int baselineY = firstBaseline + static_cast<int> (lineIdx) * lineHeight;
++	int penX = alignOffsetX + line.leftPad;
++	FT_Face prevFace = nullptr;
++	FT_UInt prevGlyph = 0;
++
++	for (uint32_t cp : line.chars) {
++	    FT_Face face = resolveFaceForCodepoint (cp);
++	    if (face == nullptr) {
++		continue;
++	    }
++	    const FT_UInt glyphIndex = FT_Get_Char_Index (face, static_cast<FT_ULong> (cp));
++	    if (prevFace == face && prevGlyph != 0 && glyphIndex != 0 && FT_HAS_KERNING (face)) {
++		FT_Vector delta {};
++		if (FT_Get_Kerning (face, prevGlyph, glyphIndex, FT_KERNING_DEFAULT, &delta) == 0) {
++		    penX += static_cast<int> (delta.x >> 6);
++		}
++	    }
++	    if (FT_Load_Glyph (face, glyphIndex, FT_LOAD_RENDER) != 0) {
++		prevFace = nullptr;
++		prevGlyph = 0;
++		continue;
++	    }
+ 
+-	for (unsigned int row = 0; row < bmp.rows; ++row) {
+-	    for (unsigned int col = 0; col < bmp.width; ++col) {
+-		const int dstX = originX + static_cast<int> (col);
++	    FT_GlyphSlot slot = face->glyph;
++	    const auto& bmp = slot->bitmap;
++	    const int originX = penX + slot->bitmap_left;
++	    const int originY = baselineY - slot->bitmap_top;
++
++	    for (unsigned int row = 0; row < bmp.rows; ++row) {
+ 		const int dstY = originY + static_cast<int> (row);
+-		if (dstX < 0 || dstX >= width || dstY < 0 || dstY >= height) {
++		if (dstY < 0 || dstY >= height) {
+ 		    continue;
+ 		}
+-		pixels[static_cast<size_t> (dstY) * width + dstX] = bmp.buffer[row * bmp.pitch + col];
++		const uint8_t* srcRow = bmp.buffer + static_cast<size_t> (row) * std::abs (bmp.pitch);
++		uint8_t* dstRow = pixels.data () + static_cast<size_t> (dstY) * width;
++		for (unsigned int col = 0; col < bmp.width; ++col) {
++		    const int dstX = originX + static_cast<int> (col);
++		    if (dstX < 0 || dstX >= width) {
++			continue;
++		    }
++		    dstRow[dstX] = std::max (dstRow[dstX], srcRow[col]);
++		}
+ 	    }
+-	}
+ 
+-	penX += slot->advance.x >> 6;
++	    penX += static_cast<int> (slot->advance.x >> 6);
++	    prevFace = face;
++	    prevGlyph = glyphIndex;
++	}
+     }
+ 
+     const bool firstUpload = (m_texture == 0);
+@@ -360,7 +629,8 @@ void CText::rebuildTextureFrom (const std::string& text) {
+     }
+ 
+     m_textureSize = { width, height };
+-    m_quadSize = { static_cast<float> (width), static_cast<float> (height) };
++    const float invScale = (m_lastRasterScale > 1e-4f) ? (1.0f / m_lastRasterScale) : 1.0f;
++    m_quadSize = { static_cast<float> (width) * invScale, static_cast<float> (height) * invScale };
+     m_lastRenderedText = text;
+ 
+     uploadQuadVertices ();
+@@ -403,18 +673,36 @@ void CText::buildShader () {
+ }
+ 
+ void CText::uploadQuadVertices () {
+-    // Quad centered at the origin, sized in pixels. Scene-space placement is
+-    // done via the model matrix using the object's origin/scale. VBO contents
+-    // are re-uploaded whenever the glyph bitmap is rebuilt so the quad always
+-    // matches the current texture dimensions.
+-    const float hx = m_quadSize.x * 0.5f;
+-    const float hy = m_quadSize.y * 0.5f;
+-    // With vflip=true (Wayland/GLFW), GL y- = screen top. So the quad bottom (y=-hy,
+-    // lower GL y) appears at screen top. UV.v=0 here = FT glyph top → shows at screen top ✓
++    // Anchor quad according to horizontalalign / verticalalign relative to origin.
++    // With vflip=true (Wayland/GLFW), lower GL y = screen top, higher GL y = screen bottom.
++    const std::string hAlign = toLowerAscii (m_text.alignment);
++    const std::string vAlign = toLowerAscii (m_text.verticalalign);
++
++    float x0 = -m_quadSize.x * 0.5f;
++    float x1 = m_quadSize.x * 0.5f;
++    if (hAlign == "left") {
++	x0 = 0.0f;
++	x1 = m_quadSize.x;
++    } else if (hAlign == "right") {
++	x0 = -m_quadSize.x;
++	x1 = 0.0f;
++    }
++
++    float y0 = -m_quadSize.y * 0.5f;
++    float y1 = m_quadSize.y * 0.5f;
++    if (vAlign == "top") {
++	y0 = 0.0f;
++	y1 = m_quadSize.y;
++    } else if (vAlign == "bottom") {
++	y0 = -m_quadSize.y;
++	y1 = 0.0f;
++    }
++
++    // UV.v=0 = FreeType glyph top -> mapped to y0 (screen top).
+     const float verts[] = {
+-	// pos        // uv
+-	-hx, -hy, 0.0f, 0.0f, hx, -hy, 1.0f, 0.0f, hx,  hy, 1.0f, 1.0f,
+-	-hx, -hy, 0.0f, 0.0f, hx, hy,  1.0f, 1.0f, -hx, hy, 0.0f, 1.0f,
++	// pos      // uv
++	x0, y0, 0.0f, 0.0f, x1, y0, 1.0f, 0.0f, x1, y1, 1.0f, 1.0f,
++	x0, y0, 0.0f, 0.0f, x1, y1, 1.0f, 1.0f, x0, y1, 0.0f, 1.0f,
+     };
+ 
+     const bool firstUpload = (m_vao == 0);
+@@ -489,13 +777,24 @@ void CText::render () {
+ 	}
+     }
+ 
+-    const unsigned int pixelSize = computeEffectivePixelSize ();
++    unsigned int pixelSize = m_lastPixelSize;
++    float rasterScale = m_lastRasterScale;
++    computeRasterParams (pixelSize, rasterScale);
++
+     if (pixelSize != m_lastPixelSize) {
+ 	m_lastPixelSize = pixelSize;
+-	FT_Set_Pixel_Sizes (m_ftFace, 0, static_cast<FT_UInt> (m_lastPixelSize));
++	m_lastRasterScale = rasterScale;
++	setAllFacePixelSizes (m_lastPixelSize);
+ 	rebuildTextureFrom (renderedText);
+     } else if (renderedText != m_lastRenderedText) {
++	m_lastRasterScale = rasterScale;
+ 	rebuildTextureFrom (renderedText);
++    } else if (std::abs (rasterScale - m_lastRasterScale) > 1e-4f) {
++	m_lastRasterScale = rasterScale;
++	const float invScale = (m_lastRasterScale > 1e-4f) ? (1.0f / m_lastRasterScale) : 1.0f;
++	m_quadSize = { static_cast<float> (m_textureSize.x) * invScale,
++		       static_cast<float> (m_textureSize.y) * invScale };
++	uploadQuadVertices ();
+     }
+ 
+     const glm::vec4 color = m_text.color->value->getVec4 ();
+@@ -511,17 +810,14 @@ void CText::render () {
+ 	scale *= parent.scale;
+     }
+ 
+-    // WE uses a Y-down coordinate system (origin at top-left, y increases downward).
+-    // The final FBO is presented to screen with vflip=true on Wayland/GLFW, which maps
+-    // GL y- to screen top and GL y+ to screen bottom. This effectively inverts Y again,
+-    // so we need: gl_y = origin.y - scene_h/2  (not the CImage-style scene_h/2 - origin.y).
+-    // CImage pre-compensates for X11 (no vflip) and gets corrected by the Wayland vflip.
+-    // CText renders with direct vflip-aware coordinates.
++    // Wallpaper Engine scene coordinates are Y-up (0 = bottom, scene_h = top), matching CImage.
++    // The final FBO is presented with vflip=true on Wayland/GLFW (lower GL y = screen top),
++    // so gl_y = scene_h/2 - origin.y matches CImage::updateScenePosition identically.
+     const float scene_w = getScene ().getCamera ().getWidth ();
+     const float scene_h = getScene ().getCamera ().getHeight ();
+     const glm::vec3 gl_origin = {
+ 	origin.x - scene_w * 0.5f,
+-	origin.y - scene_h * 0.5f,
++	scene_h * 0.5f - origin.y,
+ 	origin.z,
+     };
+ 
+@@ -529,7 +825,7 @@ void CText::render () {
+ 
+     glm::mat4 model = glm::translate (glm::mat4 (1.0f), gl_origin);
+     if (totalAngle != 0.0f) {
+-	model = glm::rotate (model, totalAngle, glm::vec3 (0.0f, 0.0f, 1.0f));
++	model = glm::rotate (model, -totalAngle, glm::vec3 (0.0f, 0.0f, 1.0f));
+     }
+     model = glm::scale (model, scale);
+ 
+diff --git a/src/WallpaperEngine/Render/Objects/CText.h b/src/WallpaperEngine/Render/Objects/CText.h
+index 06c413f..bef8272 100644
+--- a/src/WallpaperEngine/Render/Objects/CText.h
++++ b/src/WallpaperEngine/Render/Objects/CText.h
+@@ -57,16 +57,22 @@ private:
+     bool initFreeType ();
+     bool loadEmbeddedFont ();
+     bool loadSystemFont ();
+-    unsigned int computeEffectivePixelSize () const;
++    void ensureFallbackFaces ();
++    void setAllFacePixelSizes (unsigned int pixelSize);
++    FT_Face resolveFaceForCodepoint (uint32_t codepoint);
++    void computeRasterParams (unsigned int& outRasterPx, float& outRasterScale) const;
+     void initScriptLayer ();
+ 
+     const Text& m_text;
+     std::string m_lastRenderedText;
+     unsigned int m_lastPixelSize = 0;
++    float m_lastRasterScale = 1.0f;
+     Scripting::ScriptLayerHandle m_layerHandle = Scripting::kInvalidLayerHandle;
+ 
+     FT_Library m_ftLibrary = nullptr;
+     FT_Face m_ftFace = nullptr;
++    std::vector<FT_Face> m_fallbackFaces;
++    bool m_fallbackLoaded = false;
+     std::vector<uint8_t> m_fontData;
+ 
+     GLuint m_texture = 0;
+-- 
+2.56.1
+
