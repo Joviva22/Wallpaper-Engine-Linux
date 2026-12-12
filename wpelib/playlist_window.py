@@ -6,11 +6,11 @@ import time
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+from gi.repository import GdkPixbuf, GLib, Gtk, Pango
 
 from .config import load_playlists, save_playlists, load_favorite_ids, APPLY_SCRIPT
 from . import rotation, selection
-from .ui import labeled_frame, icon_button
+from .ui import icon_button, ToastOverlay
 
 INTERVAL_PRESETS = [
     ("15 min", 15),
@@ -22,51 +22,83 @@ INTERVAL_PRESETS = [
 class PlaylistWindow(Gtk.Window):
     def __init__(self, monitors, all_items, on_saved=None):
         super().__init__(title="Rotacion de wallpapers")
-        self.set_default_size(800, 560)
-        self.set_border_width(12)
+        self.set_default_size(900, 600)
         self.monitors = monitors
         self.titles_by_id = {item["id"]: item["title"] for item in all_items}
+        self._mini_thumbs = {}
+        self._mini_placeholder = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 64, 36)
+        self._mini_placeholder.fill(0x262836ff)
+        for item in all_items:
+            pb = item.get("pixbuf")
+            if isinstance(pb, GdkPixbuf.Pixbuf):
+                try:
+                    self._mini_thumbs[item["id"]] = pb.scale_simple(64, 36, GdkPixbuf.InterpType.BILINEAR)
+                except Exception:
+                    pass
         self.on_saved = on_saved
         self.playlists = load_playlists()
 
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        self.add(vbox)
+        hb = Gtk.HeaderBar()
+        hb.set_show_close_button(True)
+        hb.get_style_context().add_class("wpe-headerbar")
+        hb.set_title("Rotación de wallpapers")
+        hb.set_subtitle("Listas automáticas por pantalla")
+        self.set_titlebar(hb)
 
-        top_frame = labeled_frame("Configuracion de la pantalla")
-        top_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        top_box.set_border_width(8)
-        top_frame.add(top_box)
-
-        top_box.pack_start(Gtk.Label(label="Pantalla:"), False, False, 0)
         self.monitor_combo = Gtk.ComboBoxText()
         for mon in monitors:
             self.monitor_combo.append_text(mon)
         self.monitor_combo.set_active(0)
         self.monitor_combo.connect("changed", self.on_monitor_changed)
-        top_box.pack_start(self.monitor_combo, False, False, 0)
+        hb.pack_start(self.monitor_combo)
 
-        self.enabled_check = Gtk.CheckButton(label="Activar rotacion en esta pantalla")
-        top_box.pack_start(self.enabled_check, False, False, 0)
+        save_btn = icon_button("Guardar y aplicar", "document-save-symbolic")
+        save_btn.get_style_context().add_class("suggested-action")
+        save_btn.connect("clicked", self.on_save_clicked)
+        hb.pack_end(save_btn)
 
-        top_box.pack_start(Gtk.Label(label="Orden:"), False, False, 0)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vbox.set_border_width(14)
+        self.toast_overlay = ToastOverlay(vbox)
+        self.add(self.toast_overlay)
+
+        # Tarjeta de configuración limpia con Switch y presets segmentados
+        top_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        top_card.get_style_context().add_class("wpe-section-card")
+
+        sw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.enabled_check = Gtk.Switch()
+        self.enabled_check.set_valign(Gtk.Align.CENTER)
+        sw_lbl = Gtk.Label(label="Rotación activa", xalign=0)
+        sw_box.pack_start(self.enabled_check, False, False, 0)
+        sw_box.pack_start(sw_lbl, False, False, 0)
+        top_card.pack_start(sw_box, False, False, 0)
+
+        top_card.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 2)
+
+        top_card.pack_start(Gtk.Label(label="Orden:"), False, False, 0)
         self.mode_combo = Gtk.ComboBoxText()
         self.mode_combo.append("order", "En orden")
         self.mode_combo.append("random", "Aleatorio sin repetir")
         self.mode_combo.set_tooltip_text("Aleatorio: pasa por todos los fondos antes de repetir ninguno")
         self.mode_combo.set_active_id("order")
-        top_box.pack_start(self.mode_combo, False, False, 0)
+        top_card.pack_start(self.mode_combo, False, False, 0)
 
-        top_box.pack_start(Gtk.Label(label="Intervalo (minutos):"), False, False, 0)
+        top_card.pack_start(Gtk.Label(label="Cada (min):"), False, False, 0)
         adjustment = Gtk.Adjustment(value=30, lower=1, upper=1440, step_increment=1, page_increment=10)
         self.interval_spin = Gtk.SpinButton(adjustment=adjustment)
-        top_box.pack_start(self.interval_spin, False, False, 0)
+        top_card.pack_start(self.interval_spin, False, False, 0)
 
+        presets_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        presets_bar.get_style_context().add_class("linked")
         for label, minutes in INTERVAL_PRESETS:
             preset_btn = Gtk.Button(label=label)
+            preset_btn.get_style_context().add_class("wpe-zoom-btn")
             preset_btn.connect("clicked", lambda _b, m=minutes: self.interval_spin.set_value(m))
-            top_box.pack_start(preset_btn, False, False, 0)
+            presets_bar.pack_start(preset_btn, False, False, 0)
+        top_card.pack_end(presets_bar, False, False, 0)
 
-        vbox.pack_start(top_frame, False, False, 0)
+        vbox.pack_start(top_card, False, False, 0)
 
         status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.rotation_label = Gtk.Label(label="", xalign=0)
@@ -90,18 +122,29 @@ class PlaylistWindow(Gtk.Window):
         lists_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         vbox.pack_start(lists_box, True, True, 0)
 
-        avail_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        avail_vbox.pack_start(Gtk.Label(label="Disponibles"), False, False, 0)
+        avail_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        avail_hdr = Gtk.Label(label="DISPONIBLES (doble clic para añadir)", xalign=0)
+        avail_hdr.get_style_context().add_class("wpe-detail-section-title")
+        avail_vbox.pack_start(avail_hdr, False, False, 0)
         self.avail_search = Gtk.SearchEntry()
-        self.avail_search.set_placeholder_text("Buscar...")
+        self.avail_search.set_placeholder_text("Buscar fondos...")
         self.avail_search.connect("search-changed", self.on_avail_search_changed)
         avail_vbox.pack_start(self.avail_search, False, False, 0)
-        self.avail_store = Gtk.ListStore(str, str)  # titulo, id
+        self.avail_store = Gtk.ListStore(str, str, GdkPixbuf.Pixbuf)  # titulo, id, miniatura
         self.avail_filter = self.avail_store.filter_new()
         self.avail_filter.set_visible_func(self.avail_filter_func)
         self.avail_view = Gtk.TreeView(model=self.avail_filter)
-        self.avail_view.append_column(Gtk.TreeViewColumn("Titulo", Gtk.CellRendererText(), text=0))
+        avail_col = Gtk.TreeViewColumn("Disponibles")
+        avail_pix = Gtk.CellRendererPixbuf()
+        avail_pix.set_padding(4, 3)
+        avail_col.pack_start(avail_pix, False)
+        avail_col.add_attribute(avail_pix, "pixbuf", 2)
+        avail_txt = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+        avail_col.pack_start(avail_txt, True)
+        avail_col.add_attribute(avail_txt, "text", 0)
+        self.avail_view.append_column(avail_col)
         self.avail_view.set_headers_visible(False)
+        self.avail_view.connect("row-activated", lambda *_: self.on_add_clicked(None))
         avail_scrolled = Gtk.ScrolledWindow()
         avail_scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         avail_scrolled.set_shadow_type(Gtk.ShadowType.IN)
@@ -136,12 +179,18 @@ class PlaylistWindow(Gtk.Window):
 
         lists_box.pack_start(mid_box, False, False, 0)
 
-        playlist_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        playlist_vbox.pack_start(Gtk.Label(label="Orden de rotacion"), False, False, 0)
-        self.playlist_store = Gtk.ListStore(str, str, str)  # titulo, id, motivo por el que no rotara
+        playlist_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        pl_hdr = Gtk.Label(label="COLA DE ROTACIÓN (doble clic para quitar)", xalign=0)
+        pl_hdr.get_style_context().add_class("wpe-detail-section-title")
+        playlist_vbox.pack_start(pl_hdr, False, False, 0)
+        self.playlist_store = Gtk.ListStore(str, str, str, GdkPixbuf.Pixbuf)  # titulo, id, aviso, miniatura
         self.playlist_view = Gtk.TreeView(model=self.playlist_store)
         column = Gtk.TreeViewColumn("Titulo")
-        title_cell = Gtk.CellRendererText()
+        pl_pix = Gtk.CellRendererPixbuf()
+        pl_pix.set_padding(4, 3)
+        column.pack_start(pl_pix, False)
+        column.add_attribute(pl_pix, "pixbuf", 3)
+        title_cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
         column.pack_start(title_cell, True)
         column.add_attribute(title_cell, "text", 0)
         warn_cell = Gtk.CellRendererText()
@@ -150,6 +199,7 @@ class PlaylistWindow(Gtk.Window):
         column.add_attribute(warn_cell, "text", 2)
         self.playlist_view.append_column(column)
         self.playlist_view.set_headers_visible(False)
+        self.playlist_view.connect("row-activated", lambda *_: self.on_remove_clicked(None))
         playlist_scrolled = Gtk.ScrolledWindow()
         playlist_scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         playlist_scrolled.set_shadow_type(Gtk.ShadowType.IN)
@@ -161,14 +211,12 @@ class PlaylistWindow(Gtk.Window):
         vbox.pack_start(bottom_box, False, False, 0)
         self.status_label = Gtk.Label(label="")
         self.status_label.set_halign(Gtk.Align.START)
+        self.status_label.get_style_context().add_class("dim-label")
         bottom_box.pack_start(self.status_label, True, True, 0)
-        save_btn = icon_button("Guardar y aplicar", "document-save-symbolic")
-        save_btn.get_style_context().add_class("suggested-action")
-        save_btn.connect("clicked", self.on_save_clicked)
-        bottom_box.pack_end(save_btn, False, False, 0)
 
         for item in sorted(all_items, key=lambda i: i["title"].lower()):
-            self.avail_store.append([item["title"], item["id"]])
+            thumb = self._mini_thumbs.get(item["id"], self._mini_placeholder)
+            self.avail_store.append([item["title"], item["id"], thumb])
 
         self.load_monitor_playlist(monitors[0])
         self._poll = GLib.timeout_add_seconds(2, self._refresh_status)
@@ -176,7 +224,8 @@ class PlaylistWindow(Gtk.Window):
         self._refresh_status()
 
     def _append_playlist(self, title, wid):
-        self.playlist_store.append([title, wid, ""])
+        thumb = self._mini_thumbs.get(wid, self._mini_placeholder)
+        self.playlist_store.append([title, wid, "", thumb])
 
     def _refresh_problems(self):
         """Marca en la lista los fondos que la rotación se saltará y resume cuántos son."""
@@ -356,7 +405,9 @@ class PlaylistWindow(Gtk.Window):
                 subprocess.Popen([APPLY_SCRIPT, f"{monitor}={data['items'][start]}"])
                 skipped = f" ({len(problems)} se saltarán)" if problems else ""
                 self.status_label.set_text(f"Rotacion guardada y activada en {monitor} ({len(data['items'])} wallpapers){skipped}")
+                self.toast_overlay.show_toast(f"Rotación activada en {monitor}", "media-playlist-repeat-symbolic")
         else:
             self.status_label.set_text(f"Configuracion guardada para {monitor} (rotacion desactivada)")
+            self.toast_overlay.show_toast(f"Rotación guardada ({monitor})", "document-save-symbolic")
         if self.on_saved:
             self.on_saved()

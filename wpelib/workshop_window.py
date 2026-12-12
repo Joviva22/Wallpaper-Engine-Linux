@@ -16,7 +16,10 @@ from .steam_api import (
     verify_workshop_download, format_size, KNOWN_TAGS, RATING_TAGS, POPULARITY_OPTIONS,
     is_already_downloaded,
 )
-from .ui import icon_button, open_in_steam, open_workshop_browse, CheckListButton, WallpaperCard
+from .ui import (
+    icon_button, open_in_steam, open_workshop_browse, CheckListButton, WallpaperCard,
+    CARD_SIZES, DEFAULT_CARD_SIZE_KEY, RoundedImage, ToastOverlay, extract_dominant_color,
+)
 from .repair import attempt_repair
 
 
@@ -42,27 +45,31 @@ class WorkshopBrowserWindow(Gtk.Window):
         self._search_generation = 0
         self.connect("destroy", self._cancel_searches)
         self._selected_wid = None
+        self.card_size_key = DEFAULT_CARD_SIZE_KEY
+        self.showcase_mode = False
+        self._detail_accent_provider = Gtk.CssProvider()
         self.placeholder_pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, *THUMB_SIZE)
-        self.placeholder_pixbuf.fill(0x2f3140ff)
+        self.placeholder_pixbuf.fill(0x262836ff)
+
+        self.set_titlebar(self._build_headerbar())
 
         root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        self.add(root)
+        self.toast_overlay = ToastOverlay(root)
+        self.add(self.toast_overlay)
 
         root.pack_start(self._build_sidebar(), False, False, 0)
 
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        content.set_border_width(14)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        content.set_border_width(12)
         root.pack_start(content, True, True, 0)
-
-        content.pack_start(self._build_header(), False, False, 0)
 
         self.flowbox = Gtk.FlowBox()
         self.flowbox.set_valign(Gtk.Align.START)
         self.flowbox.set_max_children_per_line(30)
         self.flowbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.flowbox.set_activate_on_single_click(False)
-        self.flowbox.set_row_spacing(14)
-        self.flowbox.set_column_spacing(14)
+        self.flowbox.set_row_spacing(12)
+        self.flowbox.set_column_spacing(12)
         self.flowbox.set_homogeneous(True)
         self.flowbox.connect("selected-children-changed", self.on_selection_changed)
 
@@ -78,10 +85,13 @@ class WorkshopBrowserWindow(Gtk.Window):
         self.log_view.set_editable(False)
         self.log_buffer = self.log_view.get_buffer()
         log_scrolled = Gtk.ScrolledWindow()
-        log_scrolled.set_size_request(-1, 100)
+        log_scrolled.set_size_request(-1, 110)
         log_scrolled.set_shadow_type(Gtk.ShadowType.IN)
         log_scrolled.add(self.log_view)
-        content.pack_start(log_scrolled, False, False, 0)
+        self.log_expander = Gtk.Expander(label="Registro de descargas")
+        self.log_expander.set_expanded(False)
+        self.log_expander.add(log_scrolled)
+        content.pack_start(self.log_expander, False, False, 0)
 
         self.detail_revealer = Gtk.Revealer()
         self.detail_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
@@ -133,102 +143,179 @@ class WorkshopBrowserWindow(Gtk.Window):
         sidebar.pack_start(Gtk.Box(), True, True, 0)
         return sidebar
 
-    def _build_header(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    def _build_headerbar(self):
+        hb = Gtk.HeaderBar()
+        hb.set_show_close_button(True)
+        hb.get_style_context().add_class("wpe-headerbar")
 
+        brand = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        title = Gtk.Label(label="Workshop", xalign=0)
+        title.get_style_context().add_class("title")
+        self.page_label = Gtk.Label(label="Steam Workshop", xalign=0)
+        self.page_label.get_style_context().add_class("subtitle")
+        brand.pack_start(title, False, False, 0)
+        brand.pack_start(self.page_label, False, False, 0)
+        hb.pack_start(brand)
+
+        search_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.search_entry = Gtk.SearchEntry()
-        self.search_entry.set_placeholder_text("Buscar en el Workshop... (Enter para buscar, vacio = mas votados)")
+        self.search_entry.set_placeholder_text("Buscar en el Workshop... (Enter)")
         self.search_entry.get_style_context().add_class("wpe-search-big")
-        self.search_entry.set_hexpand(True)
+        self.search_entry.set_size_request(320, -1)
         self.search_entry.connect("activate", self.on_search_clicked)
-        box.pack_start(self.search_entry, True, True, 0)
+        search_box.pack_start(self.search_entry, True, True, 0)
 
         search_btn = Gtk.Button()
         search_btn.set_image(Gtk.Image.new_from_icon_name("system-search-symbolic", Gtk.IconSize.BUTTON))
         search_btn.set_tooltip_text("Buscar")
         search_btn.get_style_context().add_class("suggested-action")
         search_btn.connect("clicked", self.on_search_clicked)
-        box.pack_start(search_btn, False, False, 0)
+        search_box.pack_start(search_btn, False, False, 0)
+        hb.set_custom_title(search_box)
 
+        # Derecha: paginación + escaparate + tamaño S/M/L
+        pager = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        pager.get_style_context().add_class("linked")
         self.prev_btn = Gtk.Button()
         self.prev_btn.set_image(Gtk.Image.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON))
         self.prev_btn.set_tooltip_text("Pagina anterior")
         self.prev_btn.connect("clicked", self.on_prev_page)
         self.prev_btn.set_sensitive(False)
-        box.pack_start(self.prev_btn, False, False, 0)
-
-        self.page_label = Gtk.Label(label="")
-        box.pack_start(self.page_label, False, False, 0)
+        pager.pack_start(self.prev_btn, False, False, 0)
 
         self.next_btn = Gtk.Button()
         self.next_btn.set_image(Gtk.Image.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON))
         self.next_btn.set_tooltip_text("Pagina siguiente")
         self.next_btn.connect("clicked", self.on_next_page)
         self.next_btn.set_sensitive(False)
-        box.pack_start(self.next_btn, False, False, 0)
+        pager.pack_start(self.next_btn, False, False, 0)
+        hb.pack_end(pager)
 
-        return box
+        showcase_btn = Gtk.ToggleButton()
+        showcase_btn.set_image(Gtk.Image.new_from_icon_name("view-grid-symbolic", Gtk.IconSize.BUTTON))
+        showcase_btn.get_style_context().add_class("wpe-showcase-btn")
+        showcase_btn.set_tooltip_text("Modo escaparate (solo portadas)")
+        showcase_btn.connect("toggled", self._on_showcase_toggled)
+        hb.pack_end(showcase_btn)
+
+        zoom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        zoom_box.get_style_context().add_class("linked")
+        first_z = None
+        for key in ("S", "M", "L"):
+            zbtn = (Gtk.RadioButton.new_with_label_from_widget(first_z, key)
+                    if first_z else Gtk.RadioButton.new_with_label(None, key))
+            if first_z is None:
+                first_z = zbtn
+            zbtn.set_mode(False)
+            zbtn.get_style_context().add_class("wpe-zoom-btn")
+            zbtn.set_active(key == self.card_size_key)
+            zbtn.connect("toggled", self._on_zoom_toggled, key)
+            zoom_box.pack_start(zbtn, False, False, 0)
+        hb.pack_end(zoom_box)
+
+        return hb
+
+    def _on_zoom_toggled(self, btn, key):
+        if not btn.get_active() or key not in CARD_SIZES:
+            return
+        self.card_size_key = key
+        w, h = CARD_SIZES[key]
+        for card in self.cards.values():
+            card.set_card_size(w, h)
+
+    def _on_showcase_toggled(self, btn):
+        self.showcase_mode = bool(btn.get_active())
+        sp = 8 if self.showcase_mode else 12
+        self.flowbox.set_row_spacing(sp)
+        self.flowbox.set_column_spacing(sp)
+        for card in self.cards.values():
+            card.set_showcase_mode(self.showcase_mode)
 
     def _build_footer(self):
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.status_label = Gtk.Label(label="Escribe algo y pulsa buscar, o busca directamente para ver los mas votados.")
         self.status_label.set_halign(Gtk.Align.START)
+        self.status_label.get_style_context().add_class("dim-label")
         box.pack_start(self.status_label, True, True, 0)
         return box
 
     def _build_detail_panel(self):
-        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        panel.set_size_request(300, -1)
-        panel.set_border_width(14)
-        panel.get_style_context().add_class("wpe-detail-panel")
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.set_size_request(316, -1)
+        outer.get_style_context().add_class("wpe-detail-panel")
 
-        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.detail_accent_bar = Gtk.Box()
+        self.detail_accent_bar.get_style_context().add_class("wpe-detail-accent-bar")
+        self.detail_accent_bar.get_style_context().add_provider(
+            self._detail_accent_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+        )
+        outer.pack_start(self.detail_accent_bar, False, False, 0)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        top_row.set_border_width(10)
+        top_lbl = Gtk.Label(label="DETALLE WORKSHOP", xalign=0)
+        top_lbl.get_style_context().add_class("wpe-detail-section-title")
+        top_row.pack_start(top_lbl, True, True, 0)
         close_btn = Gtk.Button()
         close_btn.set_relief(Gtk.ReliefStyle.NONE)
         close_btn.set_image(Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON))
         close_btn.connect("clicked", lambda *_: self.flowbox.unselect_all())
         top_row.pack_end(close_btn, False, False, 0)
-        panel.pack_start(top_row, False, False, 0)
+        outer.pack_start(top_row, False, False, 0)
 
-        self.detail_image = Gtk.Image()
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.get_style_context().add_class("wpe-borderless-scroll")
+        outer.pack_start(scroll, True, True, 0)
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        panel.set_margin_start(14)
+        panel.set_margin_end(14)
+        panel.set_margin_bottom(14)
+        scroll.add(panel)
+
+        self.detail_image = RoundedImage(self.placeholder_pixbuf, width=284, height=160, radius=12)
         panel.pack_start(self.detail_image, False, False, 0)
 
         self.detail_title = Gtk.Label(xalign=0)
         self.detail_title.set_line_wrap(True)
+        self.detail_title.set_max_width_chars(1)
         self.detail_title.get_style_context().add_class("wpe-detail-title")
         panel.pack_start(self.detail_title, False, False, 0)
 
-        self.detail_open_steam_btn = icon_button("Ir a Steam", "applications-internet")
-        self.detail_open_steam_btn.get_style_context().add_class("suggested-action")
-        self.detail_open_steam_btn.connect("clicked", self._on_detail_open_steam)
-        panel.pack_start(self.detail_open_steam_btn, False, False, 0)
-
         self.detail_download_btn = icon_button("Descargar", "emblem-downloads")
+        self.detail_download_btn.get_style_context().add_class("suggested-action")
         self.detail_download_btn.connect("clicked", self._on_detail_download)
         panel.pack_start(self.detail_download_btn, False, False, 0)
 
-        panel.pack_start(Gtk.Separator(), False, False, 6)
+        self.detail_open_steam_btn = icon_button("Abrir en Steam", "applications-internet")
+        self.detail_open_steam_btn.connect("clicked", self._on_detail_open_steam)
+        panel.pack_start(self.detail_open_steam_btn, False, False, 0)
+
+        panel.pack_start(Gtk.Separator(), False, False, 4)
 
         info_title = Gtk.Label(label="INFORMACION", xalign=0)
         info_title.get_style_context().add_class("wpe-detail-section-title")
         panel.pack_start(info_title, False, False, 0)
 
         self.detail_info_grid = Gtk.Grid()
-        self.detail_info_grid.set_row_spacing(4)
+        self.detail_info_grid.set_row_spacing(5)
         self.detail_info_grid.set_column_spacing(10)
         panel.pack_start(self.detail_info_grid, False, False, 0)
 
         tags_title = Gtk.Label(label="ETIQUETAS", xalign=0)
         tags_title.get_style_context().add_class("wpe-detail-section-title")
-        panel.pack_start(tags_title, False, False, 8)
+        panel.pack_start(tags_title, False, False, 4)
 
         self.detail_tags_box = Gtk.FlowBox()
         self.detail_tags_box.set_selection_mode(Gtk.SelectionMode.NONE)
         self.detail_tags_box.set_max_children_per_line(4)
         self.detail_tags_box.set_min_children_per_line(1)
+        self.detail_tags_box.set_row_spacing(4)
+        self.detail_tags_box.set_column_spacing(4)
         panel.pack_start(self.detail_tags_box, False, False, 0)
 
-        return panel
+        return outer
 
     # -- Filtros (sidebar) -----------------------------------------------------
 
@@ -290,6 +377,8 @@ class WorkshopBrowserWindow(Gtk.Window):
         return None
 
     def append_log(self, text):
+        if hasattr(self, "log_expander") and not self.log_expander.get_expanded():
+            self.log_expander.set_expanded(True)
         end_iter = self.log_buffer.get_end_iter()
         self.log_buffer.insert(end_iter, text)
         self.log_view.scroll_to_iter(self.log_buffer.get_end_iter(), 0, False, 0, 0)
@@ -408,6 +497,8 @@ class WorkshopBrowserWindow(Gtk.Window):
             card = WallpaperCard(
                 wid, title, subtitle, pixbuf,
                 favorite=wid in self.favorite_ids, badge=badge,
+                card_size=CARD_SIZES.get(self.card_size_key, THUMB_SIZE),
+                showcase=self.showcase_mode,
             )
             card.on_assign = self.start_download
             card.on_preview = self._select_wid
@@ -531,6 +622,11 @@ class WorkshopBrowserWindow(Gtk.Window):
         card = self.cards.get(wid)
         pixbuf = card.image.get_pixbuf() if card else self.placeholder_pixbuf
         self.detail_image.set_from_pixbuf(pixbuf)
+        dom = extract_dominant_color(pixbuf)
+        if dom:
+            self._detail_accent_provider.load_from_data(
+                f".wpe-detail-accent-bar {{ background-color: {dom}; }}".encode("utf-8")
+            )
         self.detail_title.set_text(title)
 
         for child in list(self.detail_info_grid.get_children()):

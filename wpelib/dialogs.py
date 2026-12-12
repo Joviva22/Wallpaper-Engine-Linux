@@ -8,7 +8,7 @@ import subprocess
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, Gtk, Pango
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 from . import cleanup, diagnostics, profiles
 from .config import (
@@ -16,66 +16,49 @@ from .config import (
     set_hidden_password, verify_hidden_password,
 )
 from .repair import list_repairs, undo_repair
+from .ui import RoundedImage, icon_button
 
 
 def open_profiles(window, _button=None):
-    """Perfiles ("Trabajo", "Juego"...): guardan y recuperan fondos, audio, escalado, rotación y fps."""
+    """Perfiles ("Trabajo", "Juego"...): tarjetas visuales con miniatura del fondo guardado."""
     dialog = Gtk.Dialog(title="Perfiles de escritorio", transient_for=window, modal=False)
-    dialog.set_default_size(520, 420)
+    dialog.set_default_size(580, 480)
     box = dialog.get_content_area()
-    box.set_border_width(10)
-    box.set_spacing(8)
+    box.set_border_width(14)
+    box.set_spacing(10)
+
     intro = Gtk.Label(
         label="Un perfil guarda, para tus pantallas, el fondo de cada una, el audio, el escalado, la velocidad, "
               "la rotación (activa, intervalo y orden) y los fps. Las listas de rotación no se tocan.", xalign=0)
     intro.set_line_wrap(True)
+    intro.get_style_context().add_class("dim-label")
     box.pack_start(intro, False, False, 0)
-    store = Gtk.ListStore(str, str)
-    view = Gtk.TreeView(model=store)
-    view.set_headers_visible(False)
-    view.append_column(Gtk.TreeViewColumn("Perfil", Gtk.CellRendererText(), text=0))
-    view.append_column(Gtk.TreeViewColumn("Contenido", Gtk.CellRendererText(foreground="#888888"), text=1))
+
+    listbox = Gtk.ListBox()
+    listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+    listbox.get_style_context().add_class("wpe-profile-list")
     scrolled = Gtk.ScrolledWindow()
+    scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
     scrolled.set_shadow_type(Gtk.ShadowType.IN)
     scrolled.set_vexpand(True)
-    scrolled.add(view)
+    scrolled.add(listbox)
     box.pack_start(scrolled, True, True, 0)
+
     note = Gtk.Label(xalign=0)
     note.set_line_wrap(True)
+    note.get_style_context().add_class("dim-label")
     box.pack_start(note, False, False, 0)
 
-    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     entry = Gtk.Entry()
     entry.set_placeholder_text("Nombre del perfil (Trabajo, Juego, Batería...)")
-    row.pack_start(entry, True, True, 0)
-    save_btn = Gtk.Button(label="Guardar el estado actual")
-    row.pack_start(save_btn, False, False, 0)
-    box.pack_start(row, False, False, 0)
+    row_box.pack_start(entry, True, True, 0)
+    save_btn = icon_button("Guardar actual", "document-save-symbolic")
+    save_btn.get_style_context().add_class("suggested-action")
+    row_box.pack_start(save_btn, False, False, 0)
+    box.pack_start(row_box, False, False, 0)
 
-    def selected():
-        model, it = view.get_selection().get_selected()
-        return model[it][0] if it else None
-
-    def refresh():
-        store.clear()
-        for name, data in sorted(profiles.load_profiles().items()):
-            shots = len(data.get("assignments", {}))
-            store.append([name, f"{shots} pantalla(s) · {data.get('fps', '?')} fps"])
-
-    def save(*_):
-        try:
-            name = profiles.save_profile(entry.get_text(), window.monitors)
-        except ValueError as error:
-            note.set_text(str(error))
-            return
-        note.set_text(f"Perfil «{name}» guardado con el estado actual.")
-        refresh()
-
-    def apply_selected(*_):
-        name = selected()
-        if not name:
-            note.set_text("Selecciona un perfil de la lista.")
-            return
+    def apply_profile_name(name):
         ok, screens, notes = profiles.apply_profile(name, window.monitors, set(window.items_by_id))
         if not ok:
             note.set_text(notes[0])
@@ -92,18 +75,87 @@ def open_profiles(window, _button=None):
             text += " " + " ".join(notes)
         note.set_text(text)
         window.status_label.set_text(text)
+        if hasattr(window, "_toast"):
+            window._toast(f"Perfil «{name}» aplicado", "preferences-desktop-symbolic")
 
-    def delete(*_):
-        name = selected()
+    def delete_profile_name(name):
         if name and profiles.delete_profile(name):
             note.set_text(f"Perfil «{name}» borrado.")
             refresh()
 
+    def refresh():
+        for child in list(listbox.get_children()):
+            listbox.remove(child)
+        saved = sorted(profiles.load_profiles().items())
+        if not saved:
+            empty = Gtk.Label(label="Todavía no hay perfiles guardados. Escribe un nombre abajo para crear el primero.")
+            empty.set_line_wrap(True)
+            empty.get_style_context().add_class("dim-label")
+            empty.set_margin_top(24)
+            empty.set_margin_bottom(24)
+            r = Gtk.ListBoxRow()
+            r.set_selectable(False)
+            r.add(empty)
+            listbox.add(r)
+        for name, data in saved:
+            assigns = data.get("assignments", {})
+            first_wid = next(iter(assigns.values()), None)
+            item = window.items_by_id.get(first_wid) if first_wid else None
+            pb = item.get("pixbuf") if item else getattr(window, "placeholder_pixbuf", None)
+            wp_title = item.get("title") if item else (first_wid or "Sin fondo")
+
+            card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            thumb = RoundedImage(pb, width=76, height=43, radius=6)
+            thumb.set_valign(Gtk.Align.CENTER)
+            card.pack_start(thumb, False, False, 0)
+
+            meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            meta.set_valign(Gtk.Align.CENTER)
+            title_lbl = Gtk.Label(xalign=0)
+            title_lbl.set_markup(f"<b>{GLib.markup_escape_text(name)}</b>")
+            sub_lbl = Gtk.Label(
+                label=f"{len(assigns)} pantalla(s) · {data.get('fps', '?')} fps · {wp_title}",
+                xalign=0,
+            )
+            sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            sub_lbl.get_style_context().add_class("dim-label")
+            meta.pack_start(title_lbl, False, False, 0)
+            meta.pack_start(sub_lbl, False, False, 0)
+            card.pack_start(meta, True, True, 0)
+
+            apply_btn = icon_button("Aplicar", "emblem-ok-symbolic")
+            apply_btn.get_style_context().add_class("suggested-action")
+            apply_btn.set_valign(Gtk.Align.CENTER)
+            apply_btn.connect("clicked", lambda _b, n=name: apply_profile_name(n))
+            card.pack_start(apply_btn, False, False, 0)
+
+            del_btn = Gtk.Button()
+            del_btn.set_image(Gtk.Image.new_from_icon_name("user-trash-symbolic", Gtk.IconSize.BUTTON))
+            del_btn.set_tooltip_text(f"Borrar perfil «{name}»")
+            del_btn.get_style_context().add_class("wpe-destructive")
+            del_btn.set_valign(Gtk.Align.CENTER)
+            del_btn.connect("clicked", lambda _b, n=name: delete_profile_name(n))
+            card.pack_start(del_btn, False, False, 0)
+
+            row = Gtk.ListBoxRow()
+            row._profile_name = name
+            row.add(card)
+            listbox.add(row)
+        listbox.show_all()
+
+    def save(*_):
+        try:
+            name = profiles.save_profile(entry.get_text(), window.monitors)
+        except ValueError as error:
+            note.set_text(str(error))
+            return
+        entry.set_text("")
+        note.set_text(f"Perfil «{name}» guardado con el estado actual.")
+        refresh()
+
     save_btn.connect("clicked", save)
     entry.connect("activate", save)
-    view.connect("row-activated", apply_selected)
-    dialog.add_button("Borrar", 3).connect("clicked", delete)
-    dialog.add_button("Aplicar el perfil", 2).connect("clicked", apply_selected)
+    listbox.connect("row-activated", lambda _lb, r: getattr(r, "_profile_name", None) and apply_profile_name(r._profile_name))
     dialog.add_button("Cerrar", Gtk.ResponseType.CLOSE)
     dialog.connect("response", lambda d, r: d.destroy() if r == Gtk.ResponseType.CLOSE else None)
     refresh()

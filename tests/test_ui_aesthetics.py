@@ -19,22 +19,24 @@ HAS_DISPLAY = Gtk.init_check()[0] if isinstance(Gtk.init_check(), tuple) else bo
 from wpelib import ui  # noqa: E402
 
 if HAS_DISPLAY:
-    from wpelib import main_window  # noqa: E402
+    from wpelib import main_window, playlist_window, workshop_window  # noqa: E402
 
 
 class ThemeAndColorTests(unittest.TestCase):
     def test_all_theme_presets_generate_valid_gtk_css(self):
         for name in ui.THEME_PRESETS:
-            css = ui.build_css(name)
-            self.assertIn("@define-color wpe_bg", css)
-            self.assertIn("headerbar.wpe-headerbar", css)
-            self.assertIn(".wpe-toast", css)
-            if HAS_DISPLAY:
-                provider = Gtk.CssProvider()
-                errors = []
-                provider.connect("parsing-error", lambda _p, _s, err: errors.append(str(err)))
-                provider.load_from_data(css.encode("utf-8"))
-                self.assertEqual(errors, [], f"CSS parsing errors in {name}: {errors}")
+            for density in ("rounded", "compact"):
+                css = ui.build_css(name, style_density=density)
+                self.assertIn("@define-color wpe_bg", css)
+                self.assertIn("headerbar.wpe-headerbar", css)
+                self.assertIn(".wpe-toast", css)
+                self.assertIn(".wpe-selection-bar", css)
+                if HAS_DISPLAY:
+                    provider = Gtk.CssProvider()
+                    errors = []
+                    provider.connect("parsing-error", lambda _p, _s, err: errors.append(str(err)))
+                    provider.load_from_data(css.encode("utf-8"))
+                    self.assertEqual(errors, [], f"CSS parsing errors in {name}/{density}: {errors}")
 
     def test_custom_accent_override_in_css(self):
         css = ui.build_css("obsidian", accent_hex="#22aa88")
@@ -225,8 +227,55 @@ class WidgetsAestheticTests(unittest.TestCase):
             win.assign_and_apply = lambda wid, monitor=None: applied.append(wid)
             win.on_random_clicked()
             self.assertEqual(applied, ["999"])
+
+            # Widget Ahora en pantalla + acento libre + estilo compacto
+            self.assertIsInstance(win.now_playing_image, ui.RoundedImage)
+            win._set_theme("nord", accent_mode="custom", custom_accent="#ff5588", style_density="compact", notify=False)
+            self.assertEqual(win.accent_mode, "custom")
+            self.assertEqual(win.custom_accent, "#ff5588")
+            self.assertEqual(win.style_density, "compact")
+
+            # Barra flotante de selección múltiple (con >=2 elementos)
+            pb2 = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 64, 36)
+            pb2.fill(0xe83050ff)
+            win.all_items.append({
+                "id": "1000", "title": "Segundo Fondo", "type": "Video", "rating": "Everyone",
+                "tags": ["Anime"], "thumb": None, "preview_path": None, "pixbuf": pb2, "mtime": 0,
+            })
+            win.items_by_id["1000"] = win.all_items[-1]
+            win.rebuild_cards()
+            win.flowbox.select_all()
+            self.assertTrue(win.selection_bar_revealer.get_reveal_child())
+            self.assertIn("2", win.selection_count_label.get_text())
+            win.flowbox.unselect_all()
+            self.assertFalse(win.selection_bar_revealer.get_reveal_child())
         finally:
             win.destroy()
+
+    def test_secondary_windows_unified_design(self):
+        pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 64, 36)
+        pb.fill(0x3366ccff)
+        ws = workshop_window.WorkshopBrowserWindow(on_downloaded=lambda: None)
+        try:
+            self.assertIsInstance(ws.get_titlebar(), Gtk.HeaderBar)
+            self.assertIsInstance(ws.detail_image, ui.RoundedImage)
+            self.assertFalse(ws.log_expander.get_expanded())
+            ws.append_log("Descargando...\n")
+            self.assertTrue(ws.log_expander.get_expanded())
+        finally:
+            ws.destroy()
+
+        pl = playlist_window.PlaylistWindow(
+            ["HDMI-A-1"],
+            [{"id": "1", "title": "Fondo A", "pixbuf": pb}],
+        )
+        try:
+            self.assertIsInstance(pl.get_titlebar(), Gtk.HeaderBar)
+            self.assertIsInstance(pl.enabled_check, Gtk.Switch)
+            self.assertEqual(len(pl.avail_store), 1)
+            self.assertIsInstance(pl.avail_store[0][2], GdkPixbuf.Pixbuf)
+        finally:
+            pl.destroy()
 
 
 if __name__ == "__main__":

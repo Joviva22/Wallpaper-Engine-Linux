@@ -278,12 +278,16 @@ def classify_dominant_color(pixbuf_or_path):
     return "purple"
 
 
-def build_css(theme_name=DEFAULT_THEME, accent_hex=None):
-    """Genera el CSS completo para el tema elegido y un acento opcional."""
+def build_css(theme_name=DEFAULT_THEME, accent_hex=None, style_density="rounded"):
+    """Genera el CSS completo para el tema elegido, acento opcional y estilo de bordes."""
     preset = THEME_PRESETS.get(theme_name, THEME_PRESETS[DEFAULT_THEME])
     accent = accent_hex if (isinstance(accent_hex, str) and accent_hex.startswith("#") and len(accent_hex) == 7) else preset["accent"]
     accent_hover = _lighten_hex(accent, 0.10) if accent != preset["accent"] else preset["accent_hover"]
     is_light = preset["light"]
+    compact = (style_density == "compact")
+    r_card = 8 if compact else 14
+    r_btn = 6 if compact else 9
+    r_panel = 8 if compact else 12
     toast_bg = "alpha(#181a24, 0.94)" if not is_light else "alpha(#1f2230, 0.94)"
     header_bg = preset["surface"]
     card_shadow = "0 6px 18px alpha(#000000, 0.34)" if not is_light else "0 6px 16px alpha(#181c2b, 0.14)"
@@ -357,7 +361,7 @@ button {{
     background-color: @wpe_surface_alt;
     color: @wpe_text;
     border: 1px solid @wpe_border;
-    border-radius: 8px;
+    border-radius: {r_btn}px;
     padding: 6px 12px;
     box-shadow: none;
     transition: background-color 140ms ease, border-color 140ms ease;
@@ -513,7 +517,7 @@ flowbox {{
     padding: 10px;
 }}
 flowboxchild {{
-    border-radius: 14px;
+    border-radius: {r_card}px;
     padding: 6px;
     border: 2px solid transparent;
     background-color: transparent;
@@ -885,6 +889,117 @@ button.wpe-play-fab:hover {{
 box.wpe-bottom-bar {{
     padding-top: 4px;
 }}
+
+/* Interruptores modernos (Gtk.Switch) */
+switch {{
+    background-color: @wpe_surface_alt;
+    border: 1px solid @wpe_border_strong;
+    border-radius: 999px;
+    color: transparent;
+    font-size: 0pt;
+    min-width: 44px;
+    min-height: 22px;
+    transition: background-color 150ms ease, border-color 150ms ease;
+}}
+switch:checked {{
+    background-color: @wpe_accent;
+    border-color: @wpe_accent;
+}}
+switch slider {{
+    background-color: #ffffff;
+    border-radius: 999px;
+    margin: 2px;
+    min-width: 18px;
+    min-height: 18px;
+    box-shadow: 0 1px 4px alpha(#000000, 0.35);
+}}
+
+/* Tarjetas de seccion (Personalizar, Perfiles, Ahora en pantalla) */
+.wpe-section-card {{
+    background-color: @wpe_surface;
+    border: 1px solid @wpe_border;
+    border-radius: {r_panel}px;
+    padding: 10px 12px;
+}}
+.wpe-now-playing {{
+    background-color: @wpe_surface_alt;
+    border: 1px solid @wpe_border_strong;
+    border-radius: {r_panel}px;
+    padding: 8px;
+}}
+.wpe-now-playing-title {{
+    font-weight: 700;
+    font-size: 9pt;
+}}
+.wpe-now-playing button {{
+    padding: 4px 6px;
+    min-height: 0;
+    min-width: 0;
+    border-radius: 7px;
+}}
+
+/* Barra flotante de seleccion multiple */
+.wpe-selection-bar {{
+    background-color: {toast_bg};
+    color: #f3f5fc;
+    border: 1px solid alpha(@wpe_accent, 0.50);
+    border-radius: 999px;
+    padding: 6px 12px;
+    margin-bottom: 14px;
+    box-shadow: 0 10px 28px alpha(#000000, 0.50);
+}}
+.wpe-selection-bar label {{
+    color: #f3f5fc;
+    font-weight: 700;
+    font-size: 9.2pt;
+}}
+.wpe-selection-bar button {{
+    background-color: alpha(#ffffff, 0.10);
+    color: #ffffff;
+    border: 1px solid alpha(#ffffff, 0.14);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 8.8pt;
+    min-height: 0;
+}}
+.wpe-selection-bar button:hover {{
+    background-color: alpha(@wpe_accent, 0.55);
+    border-color: @wpe_accent;
+}}
+.wpe-selection-bar button.wpe-destructive {{
+    background-color: alpha(@wpe_danger, 0.25);
+    border-color: alpha(@wpe_danger, 0.45);
+}}
+.wpe-selection-bar button.wpe-destructive:hover {{
+    background-color: @wpe_danger;
+}}
+
+/* Lista de perfiles visuales */
+list.wpe-profile-list {{
+    background-color: transparent;
+}}
+list.wpe-profile-list row {{
+    background-color: @wpe_surface_alt;
+    border: 1px solid @wpe_border;
+    border-radius: {r_panel}px;
+    padding: 8px 10px;
+    margin: 4px 2px;
+}}
+list.wpe-profile-list row:hover {{
+    border-color: alpha(@wpe_accent, 0.55);
+}}
+list.wpe-profile-list row:selected {{
+    background-color: alpha(@wpe_accent, 0.22);
+    border-color: @wpe_accent;
+}}
+
+/* Expander discreto (log de descargas Workshop) */
+expander title {{
+    color: @wpe_text_dim;
+    font-size: 8.8pt;
+    font-weight: 600;
+    padding: 4px 2px;
+}}
 """
 
 
@@ -892,7 +1007,7 @@ APP_CSS = build_css(DEFAULT_THEME)
 _CSS_PROVIDER = None
 
 
-def apply_css(theme_name=DEFAULT_THEME, accent_hex=None):
+def apply_css(theme_name=DEFAULT_THEME, accent_hex=None, style_density="rounded"):
     """Aplica (o actualiza en vivo) el tema CSS global de la aplicación."""
     global _CSS_PROVIDER
     screen = Gdk.Screen.get_default()
@@ -903,7 +1018,7 @@ def apply_css(theme_name=DEFAULT_THEME, accent_hex=None):
         Gtk.StyleContext.add_provider_for_screen(
             screen, _CSS_PROVIDER, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
-    css = build_css(theme_name, accent_hex=accent_hex)
+    css = build_css(theme_name, accent_hex=accent_hex, style_density=style_density)
     _CSS_PROVIDER.load_from_data(css.encode("utf-8"))
 
 
@@ -938,6 +1053,9 @@ class RoundedImage(Gtk.DrawingArea):
     def set_from_pixbuf(self, pixbuf):
         self._pixbuf = pixbuf
         self.queue_draw()
+
+    def get_pixbuf(self):
+        return self._pixbuf
 
     def set_target_size(self, width, height):
         self.set_size_request(width, height)

@@ -59,33 +59,48 @@ class PropertiesDialog(Gtk.Dialog):
             scrolled = Gtk.ScrolledWindow()
             scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             scrolled.set_vexpand(True)
-            list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            scrolled.get_style_context().add_class("wpe-borderless-scroll")
+            list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
             list_box.set_border_width(4)
 
+            def make_section_card(heading, subtitle_text=None):
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+                card.get_style_context().add_class("wpe-section-card")
+                if heading:
+                    hdr = Gtk.Label(label=heading.upper(), xalign=0)
+                    hdr.get_style_context().add_class("wpe-detail-section-title")
+                    card.pack_start(hdr, False, False, 0)
+                if subtitle_text:
+                    hint = Gtk.Label(label=subtitle_text, xalign=0)
+                    hint.set_line_wrap(True)
+                    hint.get_style_context().add_class("dim-label")
+                    card.pack_start(hint, False, False, 0)
+                list_box.pack_start(card, False, False, 0)
+                return card
+
             if layers:
-                layers_title = Gtk.Label(label="CAPAS", xalign=0)
-                layers_title.get_style_context().add_class("wpe-detail-section-title")
-                list_box.pack_start(layers_title, False, False, 0)
-                hint = Gtk.Label(
-                    label="Fija una capa concreta para que se muestre siempre, en vez de "
-                          "depender del raton u otra logica interna del wallpaper.",
-                    xalign=0,
+                layer_card = make_section_card(
+                    "Capas",
+                    "Fija una capa concreta para que se muestre siempre, en vez de "
+                    "depender del ratón u otra lógica interna del wallpaper.",
                 )
-                hint.set_line_wrap(True)
-                hint.get_style_context().add_class("dim-label")
-                list_box.pack_start(hint, False, False, 0)
                 for layer in layers:
                     row = self._build_layer_row(layer)
                     if row:
-                        list_box.pack_start(row, False, False, 0)
-                list_box.pack_start(Gtk.Separator(), False, False, 6)
+                        layer_card.pack_start(row, False, False, 0)
 
+            current_card = None
             for prop in props:
-                if prop["type"] == "group" or prop["key"] in layer_keys:
+                if prop["key"] in layer_keys:
+                    continue
+                if prop["type"] == "group":
+                    current_card = make_section_card(_clean_label(prop["label"] or prop["key"]))
                     continue
                 row = self._build_row(prop)
                 if row:
-                    list_box.pack_start(row, False, False, 0)
+                    if current_card is None:
+                        current_card = make_section_card("Opciones generales")
+                    current_card.pack_start(row, False, False, 0)
             scrolled.add(list_box)
             box.add(scrolled)
 
@@ -105,21 +120,24 @@ class PropertiesDialog(Gtk.Dialog):
         key = layer["key"]
         current = self.overrides.get(key, layer["value"])
 
-        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         label_widget = Gtk.Label(label=_clean_label(layer["label"]), xalign=0)
         label_widget.set_line_wrap(True)
-        row.pack_start(label_widget, False, False, 0)
+        text_col.pack_start(label_widget, False, False, 0)
 
         names = ", ".join(layer["layer_names"])
         subtitle = Gtk.Label(label=f"Capa(s): {names}", xalign=0)
         subtitle.set_line_wrap(True)
         subtitle.get_style_context().add_class("dim-label")
-        row.pack_start(subtitle, False, False, 0)
+        text_col.pack_start(subtitle, False, False, 0)
+        row.pack_start(text_col, True, True, 0)
 
-        check = Gtk.CheckButton(label="Fijar siempre visible")
-        check.set_active(str(current).strip() in ("1", "true", "True"))
-        row.pack_start(check, False, False, 0)
-        self._getters[key] = lambda c=check: "1" if c.get_active() else "0"
+        sw = Gtk.Switch()
+        sw.set_valign(Gtk.Align.CENTER)
+        sw.set_active(str(current).strip() in ("1", "true", "True"))
+        row.pack_end(sw, False, False, 0)
+        self._getters[key] = lambda s=sw: "1" if s.get_active() else "0"
 
         return row
 
@@ -169,10 +187,16 @@ class PropertiesDialog(Gtk.Dialog):
 
         ptype = prop["type"]
         if ptype == "boolean":
-            check = Gtk.CheckButton()
-            check.set_active(str(current).strip() in ("1", "true", "True"))
-            row.pack_start(check, False, False, 0)
-            self._getters[key] = lambda c=check: "1" if c.get_active() else "0"
+            hrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            lbl = Gtk.Label(label=label, xalign=0)
+            lbl.set_line_wrap(True)
+            hrow.pack_start(lbl, True, True, 0)
+            sw = Gtk.Switch()
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.set_active(str(current).strip() in ("1", "true", "True"))
+            hrow.pack_end(sw, False, False, 0)
+            self._getters[key] = lambda s=sw: "1" if s.get_active() else "0"
+            return hrow
 
         elif ptype == "slider":
             try:
@@ -181,10 +205,18 @@ class PropertiesDialog(Gtk.Dialog):
                 val = float(current)
             except (TypeError, ValueError):
                 lo, hi, step, val = 0.0, 1.0, 0.01, 0.0
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.remove(label_widget)
+            hdr.pack_start(label_widget, True, True, 0)
+            val_lbl = Gtk.Label(label=f"{val:.4g}")
+            val_lbl.get_style_context().add_class("wpe-nav-count")
+            hdr.pack_end(val_lbl, False, False, 0)
+            row.pack_start(hdr, False, False, 0)
+
             adj = Gtk.Adjustment(value=val, lower=lo, upper=hi, step_increment=step)
             scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
-            scale.set_digits(3)
-            scale.set_value_pos(Gtk.PositionType.RIGHT)
+            scale.set_draw_value(False)
+            scale.connect("value-changed", lambda s, l=val_lbl: l.set_text(f"{s.get_value():.4g}"))
             row.pack_start(scale, False, False, 0)
             self._getters[key] = lambda s=scale: f"{s.get_value():.6g}"
 

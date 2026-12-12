@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Icono de bandeja para acciones rapidas de Wallpaper Engine Picker sin abrir
-la ventana completa: wallpaper aleatorio por pantalla, pausar/reanudar la
-rotacion automatica, y un acceso directo al selector completo."""
+"""Icono de bandeja para acciones rápidas de Wallpaper Engine Picker sin abrir
+la ventana completa: fondo actual, wallpaper aleatorio por pantalla, submenús
+rápidos de Favoritos y Perfiles de escritorio, pausar/reanudar la rotación
+automática y acceso directo al selector completo."""
 import fcntl
 import json
 import os
 import random
 import subprocess
 import sys
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from wpelib import config, profiles
 from wpelib.selection import eligible_ids
 
 import gi
@@ -29,40 +32,41 @@ except (ValueError, ImportError):
     except (ValueError, ImportError):
         HAVE_INDICATOR = False
 
-APPID = "431960"
-CONF_DIR = os.path.expanduser("~/.config/wallpaperengine-picker")
-CONFIG_FILE = os.path.join(CONF_DIR, "config.json")
+CONF_DIR = config.CONF_DIR
 PAUSE_FILE = os.path.join(CONF_DIR, "rotation_paused")
 PICKER_BIN = os.path.expanduser("~/.local/bin/wallpaperengine-picker")
 APPLY_BIN = os.path.expanduser("~/.local/bin/wallpaperengine-apply")
 
 
 def detect_monitors():
-    try:
-        out = subprocess.check_output(["xrandr", "--listmonitors"], text=True, stderr=subprocess.DEVNULL)
-    except Exception:
-        return []
-    lines = out.strip().splitlines()[1:]
-    return [line.split()[-1] for line in lines if line.strip()]
+    return config.detect_monitors() or []
 
 
-def get_steam_library():
+def title_for_id(wid):
+    if not wid:
+        return "-"
+    proj = os.path.join(config.WORKSHOP_DIR, wid, "project.json")
     try:
-        with open(CONFIG_FILE, encoding="utf-8") as f:
-            return json.load(f).get("steam_library")
+        with open(proj, encoding="utf-8", errors="replace") as f:
+            return json.load(f).get("title") or wid
     except Exception:
-        return None
+        return wid
 
 
 def list_local_ids():
     return sorted(eligible_ids())
 
 
+def apply_wallpaper(monitor, wid):
+    if monitor and wid:
+        subprocess.Popen([APPLY_BIN, f"{monitor}={wid}"])
+
+
 def apply_random(monitor):
     ids = list_local_ids()
     if not ids:
         return
-    subprocess.Popen([APPLY_BIN, f"{monitor}={random.choice(ids)}"])
+    apply_wallpaper(monitor, random.choice(ids))
 
 
 def toggle_pause():
@@ -73,20 +77,80 @@ def toggle_pause():
         open(PAUSE_FILE, "w").close()
 
 
+def _populate_favorites_submenu(submenu, target_monitor):
+    for child in list(submenu.get_children()):
+        submenu.remove(child)
+    favs = sorted(config.load_favorite_ids())
+    if not favs or not target_monitor:
+        empty = Gtk.MenuItem(label="(Sin favoritos)")
+        empty.set_sensitive(False)
+        submenu.append(empty)
+    else:
+        entries = sorted(((title_for_id(wid), wid) for wid in favs), key=lambda pair: pair[0].lower())
+        for title, wid in entries[:20]:
+            label = title if len(title) <= 42 else title[:39] + "…"
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", lambda _mi, m=target_monitor, w=wid: apply_wallpaper(m, w))
+            submenu.append(item)
+    submenu.show_all()
+
+
+def _populate_profiles_submenu(submenu, monitors):
+    for child in list(submenu.get_children()):
+        submenu.remove(child)
+    saved = sorted(profiles.load_profiles().items())
+    if not saved:
+        empty = Gtk.MenuItem(label="(Sin perfiles guardados)")
+        empty.set_sensitive(False)
+        submenu.append(empty)
+    else:
+        known_ids = set(list_local_ids())
+        for name, _data in saved:
+            item = Gtk.MenuItem(label=name)
+            item.connect(
+                "activate",
+                lambda _mi, n=name, mons=list(monitors), kids=known_ids: profiles.apply_profile(n, mons, kids),
+            )
+            submenu.append(item)
+    submenu.show_all()
+
+
 def build_menu():
     menu = Gtk.Menu()
 
-    open_item = Gtk.MenuItem(label="Abrir selector completo")
+    current_item = Gtk.MenuItem(label="Ahora: -")
+    current_item.set_sensitive(False)
+    menu.append(current_item)
+
+    open_item = Gtk.MenuItem(label="Abrir Elegir Fondo")
     open_item.connect("activate", lambda *_: subprocess.Popen([PICKER_BIN]))
     menu.append(open_item)
 
     monitors = detect_monitors()
+    ui_state = config.load_ui_state()
+    primary_mon = (
+        ui_state.get("target_monitor")
+        if ui_state.get("target_monitor") in monitors else (monitors[0] if monitors else None)
+    )
+
     if monitors:
         menu.append(Gtk.SeparatorMenuItem())
         for mon in monitors:
-            item = Gtk.MenuItem(label=f"Wallpaper aleatorio en {mon}")
+            item = Gtk.MenuItem(label=f"Fondo aleatorio en {mon}")
             item.connect("activate", lambda _btn, m=mon: apply_random(m))
             menu.append(item)
+
+    menu.append(Gtk.SeparatorMenuItem())
+
+    favs_item = Gtk.MenuItem(label="Favoritos")
+    favs_submenu = Gtk.Menu()
+    favs_item.set_submenu(favs_submenu)
+    menu.append(favs_item)
+
+    profiles_item = Gtk.MenuItem(label="Perfiles de escritorio")
+    profiles_submenu = Gtk.Menu()
+    profiles_item.set_submenu(profiles_submenu)
+    menu.append(profiles_item)
 
     menu.append(Gtk.SeparatorMenuItem())
     pause_item = Gtk.MenuItem()
@@ -98,12 +162,33 @@ def build_menu():
     quit_item.connect("activate", lambda *_: Gtk.main_quit())
     menu.append(quit_item)
 
-    def refresh_pause_label(*_args):
+    def refresh_dynamic_items(*_args):
         paused = os.path.isfile(PAUSE_FILE)
-        pause_item.set_label("Reanudar rotacion" if paused else "Pausar rotacion")
+        pause_item.set_label("Reanudar rotación" if paused else "Pausar rotación")
 
-    refresh_pause_label()
-    menu.connect("show", refresh_pause_label)
+        mons = detect_monitors() or monitors
+        assigns = config.load_current_assignments(mons) if mons else {}
+        if assigns:
+            parts = []
+            for mon in mons:
+                t = title_for_id(assigns.get(mon))
+                if len(t) > 28:
+                    t = t[:25] + "…"
+                parts.append(f"{mon}: {t}")
+            current_item.set_label("Ahora · " + " | ".join(parts))
+        else:
+            current_item.set_label("Ahora · Sin fondo activo")
+
+        state = config.load_ui_state()
+        target = (
+            state.get("target_monitor")
+            if state.get("target_monitor") in mons else (mons[0] if mons else primary_mon)
+        )
+        _populate_favorites_submenu(favs_submenu, target)
+        _populate_profiles_submenu(profiles_submenu, mons)
+
+    refresh_dynamic_items()
+    menu.connect("show", refresh_dynamic_items)
     menu.show_all()
     return menu
 

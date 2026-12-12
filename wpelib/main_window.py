@@ -72,7 +72,12 @@ class PickerWindow(Gtk.Window):
 
         ui_state = load_ui_state()
         self.theme_name = ui_state.get("theme") if ui_state.get("theme") in THEME_PRESETS else DEFAULT_THEME
-        self.accent_mode = ui_state.get("accent_mode") if ui_state.get("accent_mode") in ("preset", "auto") else "preset"
+        self.accent_mode = (
+            ui_state.get("accent_mode")
+            if ui_state.get("accent_mode") in ("preset", "auto", "custom") else "preset"
+        )
+        self.custom_accent = ui_state.get("custom_accent") if isinstance(ui_state.get("custom_accent"), str) else "#7c6cf0"
+        self.style_density = ui_state.get("style_density") if ui_state.get("style_density") in ("rounded", "compact") else "rounded"
         self.card_size_key = ui_state.get("card_size") if ui_state.get("card_size") in CARD_SIZES else DEFAULT_CARD_SIZE_KEY
         self.showcase_mode = bool(ui_state.get("showcase_mode", False))
         self.selected_color = None
@@ -150,7 +155,12 @@ class PickerWindow(Gtk.Window):
         self.grid_stack.set_transition_duration(150)
         self.grid_stack.add_named(scrolled, "grid")
         self.grid_stack.add_named(self._build_empty_state(), "empty")
-        content.pack_start(self.grid_stack, True, True, 0)
+
+        grid_overlay = Gtk.Overlay()
+        grid_overlay.add(self.grid_stack)
+        self.selection_bar_revealer = self._build_selection_bar()
+        grid_overlay.add_overlay(self.selection_bar_revealer)
+        content.pack_start(grid_overlay, True, True, 0)
 
         content.pack_start(self._build_bottom_bar(), False, False, 0)
 
@@ -427,13 +437,141 @@ class PickerWindow(Gtk.Window):
         sidebar.pack_start(self.sidebar_monitors_box, False, False, 0)
         self._fill_sidebar_monitors()
 
-        sidebar.pack_start(Gtk.Box(), True, True, 0)  # empuja "Ajustes" abajo
+        sidebar.pack_start(Gtk.Box(), True, True, 0)  # empuja "Ahora en pantalla" y "Ajustes" abajo
+
+        sidebar.pack_start(self._build_now_playing_card(), False, False, 4)
 
         settings_btn = make_nav_button("preferences-system-symbolic", "Ajustes y tema")
         settings_btn.connect("clicked", self.on_open_settings)
         sidebar.pack_start(settings_btn, False, False, 0)
 
         return sidebar
+
+    def _build_now_playing_card(self):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.get_style_context().add_class("wpe-now-playing")
+
+        hdr = Gtk.Label(label="AHORA EN PANTALLA", xalign=0)
+        hdr.get_style_context().add_class("wpe-detail-section-title")
+        card.pack_start(hdr, False, False, 0)
+
+        self.now_playing_image = RoundedImage(self.placeholder_pixbuf, width=190, height=106, radius=8)
+        card.pack_start(self.now_playing_image, False, False, 0)
+
+        self.now_playing_title = Gtk.Label(label="-", xalign=0)
+        self.now_playing_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.now_playing_title.set_max_width_chars(22)
+        self.now_playing_title.get_style_context().add_class("wpe-now-playing-title")
+        card.pack_start(self.now_playing_title, False, False, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        btn_row.set_homogeneous(True)
+
+        self.now_playing_audio_btn = Gtk.Button()
+        self.now_playing_audio_btn.set_image(
+            Gtk.Image.new_from_icon_name("audio-volume-muted-symbolic", Gtk.IconSize.BUTTON)
+        )
+        self.now_playing_audio_btn.set_tooltip_text("Silenciar / activar audio del monitor activo")
+        self.now_playing_audio_btn.connect("clicked", lambda *_: self.audio_toggle.set_active(not self.audio_toggle.get_active()))
+        btn_row.pack_start(self.now_playing_audio_btn, True, True, 0)
+
+        cust_btn = Gtk.Button()
+        cust_btn.set_image(Gtk.Image.new_from_icon_name("preferences-desktop-symbolic", Gtk.IconSize.BUTTON))
+        cust_btn.set_tooltip_text("Personalizar propiedades del fondo activo")
+        cust_btn.connect("clicked", self._on_now_playing_customize)
+        btn_row.pack_start(cust_btn, True, True, 0)
+
+        next_rand_btn = Gtk.Button()
+        next_rand_btn.set_image(Gtk.Image.new_from_icon_name("media-playlist-shuffle-symbolic", Gtk.IconSize.BUTTON))
+        next_rand_btn.set_tooltip_text("Siguiente fondo aleatorio")
+        next_rand_btn.connect("clicked", self.on_random_clicked)
+        btn_row.pack_start(next_rand_btn, True, True, 0)
+
+        card.pack_start(btn_row, False, False, 0)
+        return card
+
+    def _build_selection_bar(self):
+        rev = Gtk.Revealer()
+        rev.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        rev.set_transition_duration(170)
+        rev.set_halign(Gtk.Align.CENTER)
+        rev.set_valign(Gtk.Align.END)
+        rev.set_reveal_child(False)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.get_style_context().add_class("wpe-selection-bar")
+
+        self.selection_count_label = Gtk.Label(label="0 seleccionados")
+        bar.pack_start(self.selection_count_label, False, False, 4)
+
+        rot_btn = icon_button("A rotación", "media-playlist-repeat-symbolic")
+        rot_btn.connect("clicked", self._on_bulk_add_rotation)
+        bar.pack_start(rot_btn, False, False, 0)
+
+        hide_btn = icon_button("Ocultar", "list-remove-symbolic")
+        hide_btn.connect("clicked", self.on_toggle_hidden_clicked)
+        bar.pack_start(hide_btn, False, False, 0)
+
+        del_btn = icon_button("Borrar", "user-trash-symbolic")
+        del_btn.get_style_context().add_class("wpe-destructive")
+        del_btn.connect("clicked", self.on_unsubscribe_clicked)
+        bar.pack_start(del_btn, False, False, 0)
+
+        clear_btn = Gtk.Button()
+        clear_btn.set_image(Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON))
+        clear_btn.set_tooltip_text("Deseleccionar todos")
+        clear_btn.connect("clicked", lambda *_: self.flowbox.unselect_all())
+        bar.pack_start(clear_btn, False, False, 0)
+
+        rev.add(bar)
+        return rev
+
+    def _on_now_playing_customize(self, *_args):
+        wid = self.assignments.get(self.target_monitor)
+        if not wid:
+            self._toast("No hay ningún fondo activo en esta pantalla", "dialog-information-symbolic")
+            return
+        item = self.items_by_id.get(wid, {})
+        dialog = PropertiesDialog(self, wid, item.get("title", wid), on_saved=self._on_properties_saved)
+        dialog.run_and_handle()
+
+    def _on_bulk_add_rotation(self, *_args):
+        ids = self.get_selected_ids()
+        if not ids:
+            return
+        playlists = load_playlists()
+        data = playlists.setdefault(
+            self.target_monitor,
+            {"enabled": False, "interval_minutes": 30, "items": [], "current_index": 0, "last_switch": 0},
+        )
+        items = data.setdefault("items", [])
+        added = 0
+        for wid in ids:
+            if wid not in items:
+                items.append(wid)
+                added += 1
+        save_playlists(playlists)
+        self._toast(
+            f"Añadidos {added} fondo(s) a la rotación de {self.target_monitor}"
+            if added else "Los fondos seleccionados ya estaban en la rotación",
+            "media-playlist-repeat-symbolic",
+        )
+        self.flowbox.unselect_all()
+
+    def _update_now_playing_card(self):
+        if not hasattr(self, "now_playing_image"):
+            return
+        wid = self.assignments.get(self.target_monitor)
+        item = self.items_by_id.get(wid) if wid else None
+        pb = item.get("pixbuf") if item else self.placeholder_pixbuf
+        self.now_playing_image.set_from_pixbuf(pb or self.placeholder_pixbuf)
+        title = item["title"] if item else (wid or "Sin fondo")
+        self.now_playing_title.set_text(title)
+        self.now_playing_title.set_tooltip_text(f"{self.target_monitor}: {title}")
+        if hasattr(self, "now_playing_audio_btn"):
+            muted = self.audio.get(self.target_monitor, {}).get("muted", True)
+            icon = "audio-volume-high-symbolic" if not muted else "audio-volume-muted-symbolic"
+            self.now_playing_audio_btn.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
 
     def _build_monitor_row(self):
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -873,7 +1011,9 @@ class PickerWindow(Gtk.Window):
 
     def _apply_current_theme(self):
         accent_hex = None
-        if self.accent_mode == "auto":
+        if self.accent_mode == "custom" and isinstance(self.custom_accent, str):
+            accent_hex = self.custom_accent
+        elif self.accent_mode == "auto":
             active_wid = self.assignments.get(self.target_monitor)
             item = self.items_by_id.get(active_wid) if active_wid else None
             is_light = THEME_PRESETS.get(self.theme_name, THEME_PRESETS[DEFAULT_THEME])["light"]
@@ -881,18 +1021,25 @@ class PickerWindow(Gtk.Window):
                 src = item.get("pixbuf") or item.get("thumb") or item.get("preview_path")
                 if src is not None and src is not self.placeholder_pixbuf:
                     accent_hex = extract_dominant_color(src, is_light_theme=is_light)
-        apply_css(self.theme_name, accent_hex=accent_hex)
+        apply_css(self.theme_name, accent_hex=accent_hex, style_density=self.style_density)
 
-    def _set_theme(self, theme_name, accent_mode=None, notify=True):
+    def _set_theme(self, theme_name, accent_mode=None, custom_accent=None, style_density=None, notify=True):
         if theme_name in THEME_PRESETS:
             self.theme_name = theme_name
-        if accent_mode in ("preset", "auto"):
+        if accent_mode in ("preset", "auto", "custom"):
             self.accent_mode = accent_mode
+        if isinstance(custom_accent, str) and custom_accent.startswith("#") and len(custom_accent) == 7:
+            self.custom_accent = custom_accent
+        if style_density in ("rounded", "compact"):
+            self.style_density = style_density
         self._apply_current_theme()
         self.save_current_ui_state()
         if notify:
             label = THEME_PRESETS[self.theme_name]["label"]
-            extra = " + acento automático" if self.accent_mode == "auto" else ""
+            extra = (
+                " + acento automático" if self.accent_mode == "auto"
+                else (f" + acento {self.custom_accent}" if self.accent_mode == "custom" else "")
+            )
             self._toast(f"Tema: {label}{extra}", "applications-graphics-symbolic")
 
     def on_card_size_toggled(self, btn, key):
@@ -1206,6 +1353,8 @@ class PickerWindow(Gtk.Window):
         radio = getattr(self, "sidebar_monitor_radios", {}).get(mon)
         if radio is not None and getattr(radio, "thumb_image", None) is not None:
             radio.thumb_image.set_from_pixbuf(self._monitor_pixbuf(mon))
+        if mon == self.target_monitor:
+            self._update_now_playing_card()
 
     def _fill_sidebar_monitors(self):
         for child in self.sidebar_monitors_box.get_children():
@@ -1306,6 +1455,7 @@ class PickerWindow(Gtk.Window):
         self._sync_scaling_combo()
         self._sync_audio_widgets()
         self._sync_speed_combo()
+        self._update_now_playing_card()
         self._refresh_filter_state()
         if self.accent_mode == "auto":
             self._apply_current_theme()
@@ -1371,6 +1521,8 @@ class PickerWindow(Gtk.Window):
         self.audio_toggle.set_tooltip_text(
             f"Audio activado ({self.target_monitor})" if not muted else f"Audio silenciado ({self.target_monitor})"
         )
+        if hasattr(self, "now_playing_audio_btn"):
+            self.now_playing_audio_btn.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
 
     def _save_audio_for_target(self, muted, volume):
         self.audio[self.target_monitor] = {"muted": muted, "volume": volume}
@@ -1384,6 +1536,8 @@ class PickerWindow(Gtk.Window):
         self.volume_scale.set_sensitive(not muted)
         icon = "audio-volume-high-symbolic" if not muted else "audio-volume-muted-symbolic"
         self.audio_toggle.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+        if hasattr(self, "now_playing_audio_btn"):
+            self.now_playing_audio_btn.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
         self.status_label.set_text(
             f"Audio {'activado' if not muted else 'silenciado'} en {self.target_monitor}"
         )
@@ -1615,14 +1769,18 @@ class PickerWindow(Gtk.Window):
     def on_selection_changed(self, flowbox):
         ids = self.get_selected_ids()
         if len(ids) == 1:
+            self.selection_bar_revealer.set_reveal_child(False)
             self._update_detail_panel(ids[0])
             self.status_label.set_text(f"{len(self.all_items)} wallpapers")
         else:
             self.detail_revealer.set_reveal_child(False)
             self._detail_wid = None
             if len(ids) > 1:
+                self.selection_count_label.set_text(f"{len(ids)} seleccionados")
+                self.selection_bar_revealer.set_reveal_child(True)
                 self.status_label.set_text(f"{len(self.all_items)} wallpapers · {len(ids)} seleccionados")
             else:
+                self.selection_bar_revealer.set_reveal_child(False)
                 self.status_label.set_text(f"{len(self.all_items)} wallpapers")
 
     def _format_date(self, mtime):
@@ -2069,13 +2227,51 @@ class PickerWindow(Gtk.Window):
         theme_row.pack_start(theme_combo, True, True, 0)
         box.add(theme_row)
 
-        auto_accent_cb = Gtk.CheckButton(label="Color de acento automático según el fondo activo")
-        auto_accent_cb.set_active(self.accent_mode == "auto")
-        auto_accent_cb.connect(
-            "toggled",
-            lambda cb: self._set_theme(self.theme_name, accent_mode="auto" if cb.get_active() else "preset"),
+        accent_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        accent_row.pack_start(Gtk.Label(label="Color de acento:", xalign=0), False, False, 0)
+        accent_combo = Gtk.ComboBoxText()
+        accent_combo.append("preset", "Del tema")
+        accent_combo.append("auto", "Automático del fondo activo")
+        accent_combo.append("custom", "Personalizado")
+        accent_combo.set_active_id(self.accent_mode)
+        accent_row.pack_start(accent_combo, True, True, 0)
+
+        color_btn = Gtk.ColorButton()
+        rgba = Gdk.RGBA()
+        if not rgba.parse(self.custom_accent or "#7c6cf0"):
+            rgba.parse("#7c6cf0")
+        color_btn.set_rgba(rgba)
+        color_btn.set_sensitive(self.accent_mode == "custom")
+        color_btn.set_tooltip_text("Elegir color de acento personalizado")
+
+        def on_accent_mode_changed(c):
+            mode = c.get_active_id() or "preset"
+            color_btn.set_sensitive(mode == "custom")
+            self._set_theme(self.theme_name, accent_mode=mode)
+
+        def on_color_picked(btn):
+            r = btn.get_rgba()
+            hex_c = f"#{int(round(r.red * 255)):02x}{int(round(r.green * 255)):02x}{int(round(r.blue * 255)):02x}"
+            accent_combo.set_active_id("custom")
+            self._set_theme(self.theme_name, accent_mode="custom", custom_accent=hex_c)
+
+        accent_combo.connect("changed", on_accent_mode_changed)
+        color_btn.connect("color-set", on_color_picked)
+        accent_row.pack_start(color_btn, False, False, 0)
+        box.add(accent_row)
+
+        density_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        density_row.pack_start(Gtk.Label(label="Estilo de bordes:", xalign=0), False, False, 0)
+        density_combo = Gtk.ComboBoxText()
+        density_combo.append("rounded", "Suaves (redondeados)")
+        density_combo.append("compact", "Compactos")
+        density_combo.set_active_id(self.style_density)
+        density_combo.connect(
+            "changed",
+            lambda c: c.get_active_id() and self._set_theme(self.theme_name, style_density=c.get_active_id()),
         )
-        box.add(auto_accent_cb)
+        density_row.pack_start(density_combo, True, True, 0)
+        box.add(density_row)
 
         box.add(Gtk.Separator())
 
@@ -2134,6 +2330,8 @@ class PickerWindow(Gtk.Window):
             "target_monitor": self.target_monitor,
             "theme": self.theme_name,
             "accent_mode": self.accent_mode,
+            "custom_accent": self.custom_accent,
+            "style_density": self.style_density,
             "card_size": self.card_size_key,
             "showcase_mode": self.showcase_mode,
         })
@@ -2154,7 +2352,9 @@ class PickerWindow(Gtk.Window):
 def main():
     ui_state = load_ui_state()
     theme = ui_state.get("theme") if ui_state.get("theme") in THEME_PRESETS else DEFAULT_THEME
-    apply_css(theme)
+    accent = ui_state.get("custom_accent") if ui_state.get("accent_mode") == "custom" else None
+    density = ui_state.get("style_density") if ui_state.get("style_density") in ("rounded", "compact") else "rounded"
+    apply_css(theme, accent_hex=accent, style_density=density)
     win = PickerWindow()
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
