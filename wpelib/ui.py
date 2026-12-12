@@ -1585,11 +1585,11 @@ class WallpaperCard(Gtk.EventBox):
         self._badge_text = text or None
         if text:
             low = text.lower()
-            if any(k in low for k in ("fallo", "bloqueado", "error")):
+            if any(k in low for k in ("falla", "fallo", "error", "⚠")):
                 ctx.add_class("wpe-badge-bad")
-            elif any(k in low for k in ("aviso", "oculto")):
+            elif any(k in low for k in ("aviso", "oculto", "bloqueado", "web desactivado", "🔒")):
                 ctx.add_class("wpe-badge-warn")
-            elif any(k in low for k in ("funciona", "ya la tienes", "ok")):
+            elif any(k in low for k in ("funciona", "ya la tienes", "ok", "reparado", "✓")):
                 ctx.add_class("wpe-badge-ok")
             self.badge_label.set_text(text)
         self._update_overlay_visibility()

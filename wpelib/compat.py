@@ -68,7 +68,12 @@ def status(item, known_bad, history, web_allowed):
     entry = history.get(wid)
     if isinstance(entry, dict):
         when = _date(entry.get("at"))
-        how = "en una prueba" if entry.get("source") == "preview" else "como fondo"
+        src = entry.get("source")
+        how = {
+            "preview": "en una prueba",
+            "check": "en comprobación",
+            "check_repaired": "en comprobación (auto-reparado)",
+        }.get(src, "como fondo")
         if entry.get("state") == OK:
             return OK, LABELS[OK], f"Funcionó {how} el {when}."
         if entry.get("state") == FAILED:

@@ -10,7 +10,7 @@ from gi.repository import GdkPixbuf, GLib, Gtk, Pango
 
 from .config import load_playlists, save_playlists, load_favorite_ids, APPLY_SCRIPT
 from . import rotation, selection
-from .ui import icon_button, ToastOverlay
+from .ui import classify_dominant_color, icon_button, ToastOverlay
 
 INTERVAL_PRESETS = [
     ("15 min", 15),
@@ -24,7 +24,12 @@ class PlaylistWindow(Gtk.Window):
         super().__init__(title="Rotacion de wallpapers")
         self.set_default_size(900, 600)
         self.monitors = monitors
+        self.all_items = list(all_items)
+        self.items_by_id = {item["id"]: item for item in all_items}
         self.titles_by_id = {item["id"]: item["title"] for item in all_items}
+        self._active_bucket = "items"  # "items" | "day" | "night"
+        self._bucket_lists = {"items": [], "day": [], "night": []}
+        self._suppress_bucket_switch = False
         self._mini_thumbs = {}
         self._mini_placeholder = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 64, 36)
         self._mini_placeholder.fill(0x262836ff)
@@ -99,6 +104,57 @@ class PlaylistWindow(Gtk.Window):
         top_card.pack_end(presets_bar, False, False, 0)
 
         vbox.pack_start(top_card, False, False, 0)
+
+        # Tarjeta de programación Día / Noche
+        dn_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        dn_card.get_style_context().add_class("wpe-section-card")
+
+        self.dn_enabled_switch = Gtk.Switch()
+        self.dn_enabled_switch.set_valign(Gtk.Align.CENTER)
+        self.dn_enabled_switch.connect("notify::active", self._on_dn_toggled)
+        dn_card.pack_start(self.dn_enabled_switch, False, False, 0)
+        dn_card.pack_start(Gtk.Label(label="Día / Noche", xalign=0), False, False, 0)
+
+        dn_card.pack_start(Gtk.Label(label="☀️ Desde:"), False, False, 0)
+        self.day_start_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=rotation.DEFAULT_DAY_START, lower=0, upper=23, step_increment=1)
+        )
+        self.day_start_spin.set_tooltip_text("Hora de inicio del modo Día (0-23)")
+        dn_card.pack_start(self.day_start_spin, False, False, 0)
+
+        dn_card.pack_start(Gtk.Label(label="🌙 Desde:"), False, False, 0)
+        self.night_start_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=rotation.DEFAULT_NIGHT_START, lower=0, upper=23, step_increment=1)
+        )
+        self.night_start_spin.set_tooltip_text("Hora de inicio del modo Noche (0-23)")
+        dn_card.pack_start(self.night_start_spin, False, False, 0)
+
+        bucket_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        bucket_bar.get_style_context().add_class("linked")
+        self._bucket_buttons = {}
+        first_b = None
+        for bkey, blabel in (("items", "General"), ("day", "☀️ Día"), ("night", "🌙 Noche")):
+            rb = (
+                Gtk.RadioButton.new_with_label_from_widget(first_b, blabel)
+                if first_b else Gtk.RadioButton.new_with_label(None, blabel)
+            )
+            if first_b is None:
+                first_b = rb
+            rb.set_mode(False)
+            rb.get_style_context().add_class("wpe-zoom-btn")
+            rb.connect("toggled", self._on_bucket_toggled, bkey)
+            bucket_bar.pack_start(rb, False, False, 0)
+            self._bucket_buttons[bkey] = rb
+        dn_card.pack_start(bucket_bar, False, False, 4)
+
+        autofill_dn_btn = icon_button("Autorrellenar Día/Noche", "weather-clear-night-symbolic")
+        autofill_dn_btn.set_tooltip_text(
+            "Clasifica fondos claros/cálidos para Día y oscuros/fríos para Noche automáticamente"
+        )
+        autofill_dn_btn.connect("clicked", self.on_autofill_day_night)
+        dn_card.pack_end(autofill_dn_btn, False, False, 0)
+
+        vbox.pack_start(dn_card, False, False, 0)
 
         status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.rotation_label = Gtk.Label(label="", xalign=0)
@@ -180,9 +236,9 @@ class PlaylistWindow(Gtk.Window):
         lists_box.pack_start(mid_box, False, False, 0)
 
         playlist_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        pl_hdr = Gtk.Label(label="COLA DE ROTACIÓN (doble clic para quitar)", xalign=0)
-        pl_hdr.get_style_context().add_class("wpe-detail-section-title")
-        playlist_vbox.pack_start(pl_hdr, False, False, 0)
+        self.pl_hdr = Gtk.Label(label="COLA DE ROTACIÓN (doble clic para quitar)", xalign=0)
+        self.pl_hdr.get_style_context().add_class("wpe-detail-section-title")
+        playlist_vbox.pack_start(self.pl_hdr, False, False, 0)
         self.playlist_store = Gtk.ListStore(str, str, str, GdkPixbuf.Pixbuf)  # titulo, id, aviso, miniatura
         self.playlist_view = Gtk.TreeView(model=self.playlist_store)
         column = Gtk.TreeViewColumn("Titulo")
@@ -262,7 +318,12 @@ class PlaylistWindow(Gtk.Window):
             left = info["seconds_left"] or 0
             when = "en unos segundos" if left < 60 else f"en {left // 60} min"
             following = "aleatorio (sin repetir)" if info["mode"] == "random" else title(info["next"])
-            text = f"Ahora: {title(info['current'])}  ·  Siguiente: {following}  ·  cambia {when}"
+            period_tag = ""
+            if info.get("period") == "day":
+                period_tag = "☀️ Modo Día  ·  "
+            elif info.get("period") == "night":
+                period_tag = "🌙 Modo Noche  ·  "
+            text = f"{period_tag}Ahora: {title(info['current'])}  ·  Siguiente: {following}  ·  cambia {when}"
         recent = [title(w) for w in reversed(info["history"][:-1])][:4]
         if recent:
             text += "\nAntes: " + "  ←  ".join(recent)
@@ -296,31 +357,114 @@ class PlaylistWindow(Gtk.Window):
     def on_avail_search_changed(self, entry):
         self.avail_filter.refilter()
 
+    def _on_dn_toggled(self, switch, _param):
+        active = switch.get_active()
+        self.day_start_spin.set_sensitive(active)
+        self.night_start_spin.set_sensitive(active)
+
+    def _update_bucket_header(self):
+        labels = {
+            "items": "COLA GENERAL (doble clic para quitar)",
+            "day": "☀️ COLA DE DÍA (doble clic para quitar)",
+            "night": "🌙 COLA DE NOCHE (doble clic para quitar)",
+        }
+        self.pl_hdr.set_text(labels.get(self._active_bucket, "COLA DE ROTACIÓN (doble clic para quitar)"))
+
+    def _on_bucket_toggled(self, btn, bucket_key):
+        if self._suppress_bucket_switch or not btn.get_active() or bucket_key == self._active_bucket:
+            return
+        self._bucket_lists[self._active_bucket] = [row[1] for row in self.playlist_store]
+        self._active_bucket = bucket_key
+        self._load_bucket_into_store(bucket_key)
+
+    def _load_bucket_into_store(self, bucket_key):
+        self.playlist_store.clear()
+        for wid in self._bucket_lists.get(bucket_key, []):
+            self._append_playlist(self.titles_by_id.get(wid, wid), wid)
+        self._update_bucket_header()
+        self._refresh_problems()
+
+    def on_autofill_day_night(self, _button=None):
+        """Rellena automáticamente las colas de Día (tonos claros/cálidos/azules/verdes) y Noche (oscuros/morados/rojos)."""
+        allowed = selection.eligible_ids()
+        favs = load_favorite_ids()
+        # Si hay suficientes favoritos elegibles (>= 6), priorizar favoritos; si no, usar toda la biblioteca elegible.
+        eligible_items = [it for it in self.all_items if it["id"] in allowed]
+        fav_items = [it for it in eligible_items if it["id"] in favs]
+        pool = fav_items if len(fav_items) >= 6 else eligible_items
+        day_buckets = {"light", "warm", "green", "blue"}
+        day_ids, night_ids = [], []
+        for it in pool:
+            bucket = it.get("color_bucket")
+            if not bucket:
+                pb = it.get("pixbuf") or it.get("thumb_path") or it.get("preview_path")
+                bucket = classify_dominant_color(pb) if pb is not None else "dark"
+            if bucket in day_buckets:
+                day_ids.append(it["id"])
+            else:
+                night_ids.append(it["id"])
+        self._bucket_lists["day"] = day_ids[:30]
+        self._bucket_lists["night"] = night_ids[:30]
+        self.dn_enabled_switch.set_active(True)
+        if self._active_bucket in ("day", "night"):
+            self._load_bucket_into_store(self._active_bucket)
+        else:
+            self._suppress_bucket_switch = True
+            self._bucket_buttons["day"].set_active(True)
+            self._suppress_bucket_switch = False
+            self._active_bucket = "day"
+            self._load_bucket_into_store("day")
+        msg = f"Día: {len(self._bucket_lists['day'])} fondos · Noche: {len(self._bucket_lists['night'])} fondos"
+        self.status_label.set_text(msg)
+        self.toast_overlay.show_toast("Listas Día / Noche rellenadas", "weather-clear-night-symbolic")
+
     def load_monitor_playlist(self, monitor):
         data = self.playlists.get(monitor, {})
         self.enabled_check.set_active(bool(data.get("enabled", False)))
         self.mode_combo.set_active_id("random" if data.get("mode") == "random" else "order")
         self.interval_spin.set_value(data.get("interval_minutes", 30))
-        self.playlist_store.clear()
-        for wid in data.get("items", []):
-            self._append_playlist(self.titles_by_id.get(wid, wid), wid)
-        self._refresh_problems()
+        dn = rotation.normalize_day_night(data.get("day_night"))
+        self.dn_enabled_switch.set_active(dn["enabled"])
+        self.day_start_spin.set_value(dn["day_start"])
+        self.night_start_spin.set_value(dn["night_start"])
+        self.day_start_spin.set_sensitive(dn["enabled"])
+        self.night_start_spin.set_sensitive(dn["enabled"])
+        self._bucket_lists = {
+            "items": list(data.get("items", [])),
+            "day": list(dn["day_items"]),
+            "night": list(dn["night_items"]),
+        }
+        target_bucket = "day" if dn["enabled"] and self._active_bucket == "items" else self._active_bucket
+        self._suppress_bucket_switch = True
+        self._bucket_buttons[target_bucket].set_active(True)
+        self._suppress_bucket_switch = False
+        self._active_bucket = target_bucket
+        self._load_bucket_into_store(target_bucket)
         self._refresh_status()
 
     def stash_current_monitor(self):
         monitor = self.monitor_combo.get_active_text()
         if not monitor:
             return
-        items = [row[1] for row in self.playlist_store]
+        self._bucket_lists[self._active_bucket] = [row[1] for row in self.playlist_store]
         previous = self.playlists.get(monitor, {})
         self.playlists[monitor] = {
             "enabled": self.enabled_check.get_active(),
             "interval_minutes": int(self.interval_spin.get_value()),
             "mode": self.mode_combo.get_active_id() or "order",
-            "items": items,
+            "items": list(self._bucket_lists["items"]),
             "current_index": previous.get("current_index", 0),
             "last_switch": previous.get("last_switch", 0),
+            "day_night": {
+                "enabled": self.dn_enabled_switch.get_active(),
+                "day_start": int(self.day_start_spin.get_value()),
+                "night_start": int(self.night_start_spin.get_value()),
+                "day_items": list(self._bucket_lists["day"]),
+                "night_items": list(self._bucket_lists["night"]),
+            },
         }
+        if "last_period" in previous:
+            self.playlists[monitor]["last_period"] = previous["last_period"]
 
     def on_monitor_changed(self, combo):
         self.stash_current_monitor()
@@ -391,21 +535,28 @@ class PlaylistWindow(Gtk.Window):
         save_playlists(self.playlists)
         monitor = self.monitor_combo.get_active_text()
         data = self.playlists.get(monitor, {})
-        if data.get("enabled") and data.get("items"):
+        active_items = rotation.effective_items(data)
+        if data.get("enabled") and active_items:
             # Se empieza por el primer fondo que de verdad puede rotar (no por uno oculto, roto o web bloqueado).
-            problems = selection.playlist_problems(data["items"])
-            start = next((i for i, wid in enumerate(data["items"]) if wid not in problems), None)
+            problems = selection.playlist_problems(active_items)
+            start = next((i for i, wid in enumerate(active_items) if wid not in problems), None)
             if start is None:
                 self.status_label.set_text(f"Guardado en {monitor}, pero ningún fondo de la lista puede rotar: no cambiará.")
             else:
                 data["current_index"] = start
                 data["last_switch"] = int(time.time())
+                period = rotation.active_period(data)
+                if period is not None:
+                    data["last_period"] = period
                 self.playlists[monitor] = data
                 save_playlists(self.playlists, fresh_progress={monitor})
-                subprocess.Popen([APPLY_SCRIPT, f"{monitor}={data['items'][start]}"])
+                subprocess.Popen([APPLY_SCRIPT, f"{monitor}={active_items[start]}"])
                 skipped = f" ({len(problems)} se saltarán)" if problems else ""
-                self.status_label.set_text(f"Rotacion guardada y activada en {monitor} ({len(data['items'])} wallpapers){skipped}")
-                self.toast_overlay.show_toast(f"Rotación activada en {monitor}", "media-playlist-repeat-symbolic")
+                mode_note = " (Día)" if period == "day" else (" (Noche)" if period == "night" else "")
+                self.status_label.set_text(
+                    f"Rotacion guardada y activada en {monitor}{mode_note} ({len(active_items)} wallpapers){skipped}"
+                )
+                self.toast_overlay.show_toast(f"Rotación activada en {monitor}{mode_note}", "media-playlist-repeat-symbolic")
         else:
             self.status_label.set_text(f"Configuracion guardada para {monitor} (rotacion desactivada)")
             self.toast_overlay.show_toast(f"Rotación guardada ({monitor})", "document-save-symbolic")

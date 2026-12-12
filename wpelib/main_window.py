@@ -36,7 +36,7 @@ from .workshop_window import WorkshopBrowserWindow
 from .playlist_window import PlaylistWindow
 from .properties_window import PropertiesDialog
 from .stage_window import StageCharactersWindow
-from . import compat, dialogs
+from . import compat, dialogs, fullscreen_pause
 from .nav_widgets import FiltersMenuButton, make_nav_button, make_nav_radio
 from .live_preview import LivePreview, PREVIEW_SECONDS
 from .repair import attempt_repair, attempt_repair_all
@@ -628,6 +628,7 @@ class PickerWindow(Gtk.Window):
         add_action("Desuscribirse (seleccionados)", "user-trash-symbolic", self.on_unsubscribe_clicked)
         box.pack_start(Gtk.Separator(), False, False, 2)
         add_action("Desactivar fondos web", "dialog-password-symbolic", self._disable_web_wallpapers)
+        add_action("Comprobar fondos nuevos / biblioteca...", "system-search-symbolic", self._open_health_check)
         add_action("Reparar toda la biblioteca", "applications-utilities-symbolic", self.on_repair_all_clicked)
         add_action("Diagnóstico...", "dialog-information-symbolic", self._open_diagnostics)
         add_action("Perfiles de escritorio...", "preferences-desktop-symbolic", self._open_profiles)
@@ -937,7 +938,9 @@ class PickerWindow(Gtk.Window):
             return label
         if wid in self.hidden_ids:
             return "Oculto"
-        return label
+        if state == compat.OK:
+            return "✓"
+        return None
 
     def _update_card_badge(self, wid):
         card = self.cards.get(wid)
@@ -2182,6 +2185,9 @@ class PickerWindow(Gtk.Window):
     def _open_diagnostics(self, _button=None):
         dialogs.open_diagnostics(self)
 
+    def _open_health_check(self, _button=None):
+        dialogs.open_health_check(self)
+
     def _open_stage_characters(self, _button=None):
         """Ventana para descargar y quitar los personajes del wallpaper Nikke Stage."""
         existing = getattr(self, "stage_window", None)
@@ -2272,6 +2278,86 @@ class PickerWindow(Gtk.Window):
         )
         density_row.pack_start(density_combo, True, True, 0)
         box.add(density_row)
+
+        box.add(Gtk.Separator())
+
+        auto_hdr = Gtk.Label(label="PAUSA INTELIGENTE Y AUTOMATIZACIONES", xalign=0)
+        auto_hdr.get_style_context().add_class("wpe-detail-section-title")
+        box.add(auto_hdr)
+
+        sp_settings = fullscreen_pause.load_smart_pause_settings()
+        sp_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sp_card.get_style_context().add_class("wpe-section-card")
+
+        def add_sp_switch(key, label_text, tooltip):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            lbl = Gtk.Label(label=label_text, xalign=0)
+            lbl.set_tooltip_text(tooltip)
+            sw = Gtk.Switch()
+            sw.set_active(bool(sp_settings.get(key, False)))
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.set_tooltip_text(tooltip)
+
+            def on_toggled(widget, _param, k=key):
+                active = widget.get_active()
+                fullscreen_pause.save_smart_pause_settings({k: active})
+                if active:
+                    fullscreen_pause.ensure_daemon_running()
+
+            sw.connect("notify::active", on_toggled)
+            row.pack_start(lbl, True, True, 0)
+            row.pack_end(sw, False, False, 0)
+            sp_card.pack_start(row, False, False, 0)
+            return sw
+
+        add_sp_switch(
+            "pause_on_fullscreen",
+            "Pausar con ventanas a pantalla completa",
+            "Congela el motor (0% GPU/CPU) cuando hay una app o vídeo a pantalla completa",
+        )
+        add_sp_switch(
+            "pause_on_games",
+            "Pausar automáticamente al jugar (Steam / Proton / juegos)",
+            "Detecta juegos activos incluso en modo ventana sin bordes y pausa todas las pantallas",
+        )
+        add_sp_switch(
+            "pause_on_battery",
+            "Pausar al usar batería",
+            "Ahorra energía congelando los fondos mientras el portátil está desenchufado",
+        )
+        add_sp_switch(
+            "pause_all_screens",
+            "Pausar todas las pantallas al abrir pantalla completa",
+            "Si tienes varios monitores, pausa todos los fondos aunque solo uno esté a pantalla completa",
+        )
+
+        sp_state = fullscreen_pause.load_smart_pause_state()
+        reason_map = {
+            "game": "juego activo" + (f" ({', '.join(sp_state.get('games', []))})" if sp_state.get("games") else ""),
+            "fullscreen": "pantalla completa",
+            "battery": "modo batería",
+        }
+        if sp_state.get("paused_screens") and sp_state.get("reason"):
+            sp_status_txt = (
+                f"Estado actual: ⏸ Pausado por {reason_map.get(sp_state['reason'], sp_state['reason'])} "
+                f"({', '.join(sp_state['paused_screens'])})"
+            )
+        else:
+            sp_status_txt = "Estado actual: ▶ En ejecución normal"
+        sp_status_lbl = Gtk.Label(label=sp_status_txt, xalign=0)
+        sp_status_lbl.set_line_wrap(True)
+        sp_status_lbl.get_style_context().add_class("dim-label")
+        sp_card.pack_start(sp_status_lbl, False, False, 0)
+        box.add(sp_card)
+
+        auto_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dn_btn = icon_button("Programación Día / Noche...", "weather-clear-night-symbolic")
+        dn_btn.connect("clicked", lambda *_: (dialog.destroy(), self.on_open_playlist_window(None)))
+        hc_btn = icon_button("Comprobar fondos nuevos...", "system-search-symbolic")
+        hc_btn.connect("clicked", lambda *_: (dialog.destroy(), self._open_health_check()))
+        auto_actions.pack_start(dn_btn, True, True, 0)
+        auto_actions.pack_start(hc_btn, True, True, 0)
+        box.add(auto_actions)
 
         box.add(Gtk.Separator())
 

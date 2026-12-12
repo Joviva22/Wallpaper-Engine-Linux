@@ -1,24 +1,28 @@
-"""Pausa el fondo de una pantalla mientras hay una ventana a pantalla completa en ella.
+"""Pausa el fondo de una pantalla mientras hay una ventana a pantalla completa, un juego
+activo (Steam/Proton/gamescope/procesos configurados) o el equipo está en batería.
 
 El motor (linux-wallpaperengine) ya pausa por pantalla completa, pero en Wayland lo
 detecta con wlr-foreign-toplevel, un protocolo que KDE Plasma no implementa: en
 Plasma el fondo seguia renderizando debajo de los juegos.
 
 Aqui se hace desde fuera:
-  1. Un script de KWin (API oficial de scripting, cargado por D-Bus) mira las ventanas
-     y avisa por D-Bus de que pantallas tienen una ventana a pantalla completa, no
-     minimizada y en el escritorio virtual actual.
-  2. Este demonio recibe el aviso y congela (SIGSTOP) el motor de esas pantallas y sus
-     subprocesos (los fondos web usan procesos de CEF). La ultima imagen se queda fija,
-     sin gastar CPU ni GPU. Al salir de pantalla completa se reanuda (SIGCONT).
+  1. Un script de KWin (API oficial de scripting, cargado por D-Bus) — o `hyprctl` si
+     corre en Hyprland — avisa de qué pantallas tienen una ventana a pantalla completa,
+     no minimizada y en el escritorio virtual actual.
+  2. Además revisa periódicamente si hay juegos activos (`pause_on_games`) o si el
+     equipo está en batería (`pause_on_battery`), leyendo la configuración en caliente.
+  3. Congela (SIGSTOP) el motor y sus subprocesos (CEF en fondos web). La última imagen
+     se queda fija con 0% CPU/GPU, y se reanuda (SIGCONT) al salir.
 
 Uso: wallpaperengine-fullscreen-pause   (se queda en segundo plano; una sola instancia)
-Se desactiva con "pause_on_fullscreen": false en config.json.
 """
 import glob
+import json
 import os
 import signal
+import subprocess
 import sys
+import time
 
 from wpelib import config
 
@@ -26,6 +30,25 @@ SERVICE = "org.wallpaperengine.FullscreenPause"
 OBJECT_PATH = "/"
 KWIN_PLUGIN = "wallpaperengine-fullscreen-pause"
 RECHECK_SECONDS = 3
+
+DEFAULT_SMART_PAUSE = {
+    "pause_on_fullscreen": True,
+    "pause_on_games": True,
+    "pause_on_battery": False,
+    "pause_all_screens": False,
+    "game_processes": [],
+}
+
+_GAME_MARKERS = ("gamescope", "gamemoderun")
+_WINE_LOADERS = ("wine-preloader", "wine64-preloader", "wineserver")
+_IGNORE_COMM = {
+    "linux-wallpaperengine",
+    "wallpaperengine-picker",
+    "wallpaperengine-tray",
+    "wallpaperengine-fullscreen-pause",
+    "steam",
+    "steamwebhelper",
+}
 
 INTROSPECTION_XML = f"""
 <node>
@@ -156,34 +179,283 @@ def send_to_tree(pid, sig, kill=os.kill):
             pass
 
 
+def state_file(conf_dir=None):
+    return os.path.join(conf_dir or config.CONF_DIR, "smart_pause_state.json")
+
+
+def load_smart_pause_settings():
+    cfg = config.load_json(config.CONFIG_FILE, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    out = dict(DEFAULT_SMART_PAUSE)
+    for key in ("pause_on_fullscreen", "pause_on_games", "pause_on_battery", "pause_all_screens"):
+        if key in cfg and isinstance(cfg[key], bool):
+            out[key] = cfg[key]
+    procs = cfg.get("game_processes")
+    if isinstance(procs, list):
+        out["game_processes"] = [str(p).strip() for p in procs if str(p).strip()]
+    return out
+
+
+def save_smart_pause_settings(updates):
+    with config.FileLock(os.path.join(config.CONF_DIR, "config.lock")):
+        cfg = config.load_config()
+        for key in ("pause_on_fullscreen", "pause_on_games", "pause_on_battery", "pause_all_screens"):
+            if key in updates:
+                cfg[key] = bool(updates[key])
+        if "game_processes" in updates and isinstance(updates["game_processes"], list):
+            cfg["game_processes"] = [str(p).strip() for p in updates["game_processes"] if str(p).strip()]
+        config.save_config(cfg)
+        config.CONFIG.update(cfg)
+    return load_smart_pause_settings()
+
+
+def load_smart_pause_state(conf_dir=None):
+    data = config.load_json(state_file(conf_dir), {})
+    return data if isinstance(data, dict) else {}
+
+
+def detect_active_games(proc_root="/proc", extra_names=None):
+    """Detecta juegos activos en /proc (Steam/Proton, gamescope, gamemoderun o lista personalizada)."""
+    extra = [n.strip().lower() for n in (extra_names or []) if str(n).strip()]
+    found = []
+    seen = set()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pdir = os.path.join(proc_root, entry)
+        try:
+            with open(os.path.join(pdir, "comm"), encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+        except OSError:
+            continue
+        comm_l = comm.lower()
+        if comm_l in _IGNORE_COMM:
+            continue
+        try:
+            with open(os.path.join(pdir, "cmdline"), "rb") as f:
+                raw_cmd = f.read()
+        except OSError:
+            continue
+        if not raw_cmd:
+            continue
+        parts = [p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p]
+        cmd = " ".join(parts)
+        cmd_l = cmd.lower()
+
+        matched = None
+        if "steamlaunch" in cmd_l and "appid=" in cmd_l:
+            # Ignorar Wallpaper Engine (AppId=431960)
+            if f"appid={config.APPID}" not in cmd_l:
+                for token in parts:
+                    if token.lower().startswith("appid="):
+                        matched = f"Steam {token}"
+                        break
+                if not matched:
+                    matched = "Steam"
+        elif comm_l in _GAME_MARKERS:
+            matched = comm
+        elif comm_l in _WINE_LOADERS and ("steamapps/common" in cmd_l or "proton" in cmd_l):
+            if "wallpaper_engine" not in cmd_l and "wallpaper32" not in cmd_l and "wallpaper64" not in cmd_l:
+                exe = next((os.path.basename(t) for t in parts if t.lower().endswith(".exe")), comm)
+                matched = exe
+        elif extra:
+            for name in extra:
+                if name in comm_l or name in cmd_l:
+                    matched = comm or name
+                    break
+
+        if matched and matched not in seen:
+            seen.add(matched)
+            found.append(matched)
+    return sorted(found)
+
+
+def is_on_battery(power_root="/sys/class/power_supply"):
+    """True si el equipo tiene una batería descargándose y ningún adaptador de corriente conectado."""
+    try:
+        supplies = os.listdir(power_root)
+    except OSError:
+        return False
+    discharging = False
+    for name in supplies:
+        base = os.path.join(power_root, name)
+        try:
+            with open(os.path.join(base, "type"), encoding="utf-8", errors="replace") as f:
+                kind = f.read().strip().lower()
+        except OSError:
+            continue
+        if kind == "mains":
+            try:
+                with open(os.path.join(base, "online"), encoding="utf-8", errors="replace") as f:
+                    if f.read().strip() == "1":
+                        return False
+            except OSError:
+                pass
+        elif kind == "battery":
+            try:
+                with open(os.path.join(base, "status"), encoding="utf-8", errors="replace") as f:
+                    if f.read().strip().lower() == "discharging":
+                        discharging = True
+            except OSError:
+                pass
+    return discharging
+
+
+def detect_hyprland_fullscreen_outputs(run_fn=subprocess.run):
+    """Consulta hyprctl en sesiones Hyprland; devuelve set[str] o None si no aplica."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return None
+    try:
+        mon_res = run_fn(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=2)
+        cli_res = run_fn(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=2)
+        if mon_res.returncode != 0 or cli_res.returncode != 0:
+            return None
+        monitors = json.loads(mon_res.stdout or "[]")
+        clients = json.loads(cli_res.stdout or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    active_ws = {}
+    id_to_name = {}
+    for m in monitors:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("id")
+        name = m.get("name")
+        if mid is not None and name:
+            id_to_name[mid] = name
+            ws = m.get("activeWorkspace") or {}
+            if isinstance(ws, dict) and ws.get("id") is not None:
+                active_ws[name] = ws["id"]
+    out = set()
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("fullscreen") or c.get("hidden"):
+            continue
+        name = id_to_name.get(c.get("monitor"))
+        ws = c.get("workspace") or {}
+        if name and isinstance(ws, dict) and ws.get("id") == active_ws.get(name):
+            out.add(name)
+    return out
+
+
+def ensure_daemon_running():
+    """Arranca wallpaperengine-fullscreen-pause en segundo plano si no hay una instancia activa."""
+    bin_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+        "bin",
+        "wallpaperengine-fullscreen-pause",
+    )
+    if not os.path.isfile(bin_path):
+        return False
+    try:
+        subprocess.Popen(
+            [bin_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
 class Pauser:
-    def __init__(self, kill=os.kill, engines_fn=engine_pids, stopped_fn=is_stopped):
+    def __init__(
+        self,
+        kill=os.kill,
+        engines_fn=engine_pids,
+        stopped_fn=is_stopped,
+        settings_fn=None,
+        games_fn=None,
+        battery_fn=None,
+        state_path=None,
+    ):
         self.fullscreen = set()
         self.paused = set()  # pids que hemos congelado nosotros
         self._kill = kill
         self._engines = engines_fn
         self._is_stopped = stopped_fn
+        self._settings_fn = settings_fn
+        self._games_fn = games_fn
+        self._battery_fn = battery_fn
+        self._state_path = state_path
+        self._last_state = None
+        self.last_reason = None
+        self.last_games = []
 
     def set_fullscreen(self, outputs):
         self.fullscreen = set(outputs)
         self.apply()
 
+    def _effective_targets(self, engines):
+        settings = self._settings_fn() if self._settings_fn else {
+            "pause_on_fullscreen": True,
+            "pause_on_games": False,
+            "pause_on_battery": False,
+            "pause_all_screens": False,
+            "game_processes": [],
+        }
+        all_screens = set(engines.keys())
+        self.last_games = []
+        if settings.get("pause_on_games") and self._games_fn is not None:
+            games = self._games_fn(extra_names=settings.get("game_processes"))
+            if games:
+                self.last_games = list(games)
+                self.last_reason = "game"
+                return all_screens
+        if settings.get("pause_on_battery") and self._battery_fn is not None:
+            if self._battery_fn():
+                self.last_reason = "battery"
+                return all_screens
+        if settings.get("pause_on_fullscreen", True) and self.fullscreen:
+            self.last_reason = "fullscreen"
+            return all_screens if settings.get("pause_all_screens") else set(self.fullscreen)
+        self.last_reason = None
+        return set()
+
+    def _write_state(self, engines, targets):
+        if not self._state_path:
+            return
+        paused_screens = sorted(s for s in targets if s in engines)
+        payload = {
+            "paused_screens": paused_screens,
+            "reason": self.last_reason if paused_screens else None,
+            "games": self.last_games[:3] if self.last_reason == "game" else [],
+        }
+        if payload == self._last_state:
+            return
+        self._last_state = payload
+        try:
+            config.atomic_write_json(self._state_path, {**payload, "updated_at": int(time.time())})
+        except OSError:
+            pass
+
     def apply(self):
         engines = self._engines()
+        targets = self._effective_targets(engines)
         stopped = {pid for pid in engines.values() if pid in self.paused or self._is_stopped(pid)}
-        for pid, sig in plan_signals(engines, self.fullscreen, stopped):
+        for pid, sig in plan_signals(engines, targets, stopped):
             send_to_tree(pid, sig, kill=self._kill)
             if sig == signal.SIGSTOP:
                 self.paused.add(pid)
             else:
                 self.paused.discard(pid)
         self.paused &= set(engines.values())
+        self._write_state(engines, targets)
         return True
 
     def resume_all(self):
         for pid in list(self.paused):
             send_to_tree(pid, signal.SIGCONT, kill=self._kill)
         self.paused.clear()
+        self.last_reason = None
+        self.last_games = []
+        self._write_state({}, set())
 
 
 def _script_path():
@@ -206,9 +478,13 @@ def _load_kwin_script(bus, Gio, GLib):
 
 
 def main():
-    cfg = config.load_json(config.CONFIG_FILE, {})
-    if isinstance(cfg, dict) and cfg.get("pause_on_fullscreen") is False:
-        print("Pausa por pantalla completa desactivada en config.json")
+    settings = load_smart_pause_settings()
+    if not any((
+        settings.get("pause_on_fullscreen"),
+        settings.get("pause_on_games"),
+        settings.get("pause_on_battery"),
+    )):
+        print("Todas las opciones de pausa inteligente están desactivadas en config.json")
         return 0
 
     import gi
@@ -217,7 +493,12 @@ def main():
     from gi.repository import Gio, GLib
 
     loop = GLib.MainLoop()
-    pauser = Pauser()
+    pauser = Pauser(
+        settings_fn=load_smart_pause_settings,
+        games_fn=detect_active_games,
+        battery_fn=is_on_battery,
+        state_path=state_file(),
+    )
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
 
@@ -227,15 +508,16 @@ def main():
         invocation.return_value(None)
 
     bus.register_object(OBJECT_PATH, node.interfaces[0], on_call, None, None)
-    owner = {"ok": None}
+    owner = {"ok": None, "hyprland_poll": False}
 
     def acquired(*_a):
         owner["ok"] = True
         try:
             owner["kwin"] = _load_kwin_script(bus, Gio, GLib)
         except GLib.Error as exc:
-            print(f"No se pudo cargar el script de KWin: {exc.message}", file=sys.stderr)
-            loop.quit()
+            # Si no estamos en KWin, seguimos activos para pausa por juegos/batería y/o Hyprland.
+            owner["hyprland_poll"] = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
+            print(f"KWin no disponible ({exc.message}); continuando en modo juegos/batería.", file=sys.stderr)
 
     def lost(*_a):
         if owner["ok"] is None:
@@ -245,8 +527,16 @@ def main():
     name_id = Gio.bus_own_name_on_connection(
         bus, SERVICE, Gio.BusNameOwnerFlags.DO_NOT_QUEUE, acquired, lost
     )
+
+    def periodic_check():
+        if owner.get("hyprland_poll"):
+            fs = detect_hyprland_fullscreen_outputs()
+            if fs is not None:
+                pauser.fullscreen = fs
+        return pauser.apply()
+
     # Los motores se reinician (cambio de fondo, crash): revisar cada pocos segundos.
-    GLib.timeout_add_seconds(RECHECK_SECONDS, pauser.apply)
+    GLib.timeout_add_seconds(RECHECK_SECONDS, periodic_check)
 
     def stop(*_a):
         loop.quit()

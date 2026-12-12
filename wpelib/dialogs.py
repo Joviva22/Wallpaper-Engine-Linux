@@ -10,10 +10,10 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk, Pango
 
-from . import cleanup, diagnostics, profiles
+from . import cleanup, compat, diagnostics, health_check, profiles
 from .config import (
-    CONF_DIR, clear_hidden_password, has_hidden_password, load_audio, load_fps, load_scaling, load_speed,
-    set_hidden_password, verify_hidden_password,
+    CONF_DIR, clear_hidden_password, has_hidden_password, load_audio, load_fps, load_known_bad, load_scaling,
+    load_speed, set_hidden_password, verify_hidden_password,
 )
 from .repair import list_repairs, undo_repair
 from .ui import RoundedImage, icon_button
@@ -446,3 +446,221 @@ def manage_pin(window):
         window.status_label.set_text("PIN de 'Ocultos' guardado")
         break
     dialog.destroy()
+
+
+def open_health_check(window, _button=None):
+    """Comprueba en segundo plano fondos nuevos/fallidos/biblioteca, detecta pantalla negra o
+    errores de shader, auto-repara si es posible y actualiza los badges en la galería."""
+    dialog = Gtk.Dialog(title="Comprobar fondos y auto-reparar", transient_for=window, modal=False)
+    dialog.set_default_size(640, 520)
+    box = dialog.get_content_area()
+    box.set_border_width(14)
+    box.set_spacing(10)
+
+    intro = Gtk.Label(
+        label="Prueba cada fondo en una ventana pequeña aislada (sin cambiar tu escritorio), detecta "
+              "pantallas negras o errores de shader, intenta auto-repararlos y marca su estado en cada tarjeta.",
+        xalign=0,
+    )
+    intro.set_line_wrap(True)
+    intro.get_style_context().add_class("dim-label")
+    box.pack_start(intro, False, False, 0)
+
+    known_bad = load_known_bad()
+    history = compat.load_history()
+    all_items = list(getattr(window, "all_items", []) or [])
+    hidden_ids = set(getattr(window, "hidden_ids", set()) or set())
+
+    cnt_untested = len(health_check.select_targets(all_items, "untested", known_bad, history, hidden_ids))
+    cnt_failed = len(health_check.select_targets(all_items, "failed", known_bad, history, hidden_ids))
+    cnt_all = len(health_check.select_targets(all_items, "all", known_bad, history, hidden_ids))
+
+    cfg_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    cfg_card.get_style_context().add_class("wpe-section-card")
+
+    scope_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    scope_row.pack_start(Gtk.Label(label="Alcance:", xalign=0), False, False, 0)
+    scope_combo = Gtk.ComboBoxText()
+    scope_combo.append("untested", f"Fondos nuevos / sin probar ({cnt_untested})")
+    scope_combo.append("failed", f"Solo con fallos conocidos ({cnt_failed})")
+    scope_combo.append("all", f"Toda la biblioteca ({cnt_all})")
+    scope_combo.set_active_id("untested" if cnt_untested > 0 else ("failed" if cnt_failed > 0 else "all"))
+    scope_row.pack_start(scope_combo, True, True, 0)
+    cfg_card.pack_start(scope_row, False, False, 0)
+
+    repair_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    repair_lbl = Gtk.Label(label="Auto-reparar automáticamente si algún fondo falla", xalign=0)
+    repair_switch = Gtk.Switch()
+    repair_switch.set_active(True)
+    repair_switch.set_valign(Gtk.Align.CENTER)
+    repair_row.pack_start(repair_lbl, True, True, 0)
+    repair_row.pack_end(repair_switch, False, False, 0)
+    cfg_card.pack_start(repair_row, False, False, 0)
+    box.pack_start(cfg_card, False, False, 0)
+
+    progress = Gtk.ProgressBar()
+    progress.set_show_text(True)
+    progress.set_text("Listo para comprobar")
+    box.pack_start(progress, False, False, 0)
+
+    summary_lbl = Gtk.Label(label="✓ 0 OK   ·   🔧 0 reparados   ·   ⚠ 0 fallos   ·   🔒 0 bloqueados", xalign=0)
+    summary_lbl.get_style_context().add_class("dim-label")
+    box.pack_start(summary_lbl, False, False, 0)
+
+    listbox = Gtk.ListBox()
+    listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+    scrolled = Gtk.ScrolledWindow()
+    scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scrolled.set_shadow_type(Gtk.ShadowType.IN)
+    scrolled.set_vexpand(True)
+    scrolled.add(listbox)
+    box.pack_start(scrolled, True, True, 0)
+
+    ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    start_btn = icon_button("Iniciar comprobación", "media-playback-start-symbolic")
+    start_btn.get_style_context().add_class("suggested-action")
+    stop_btn = icon_button("Detener", "process-stop-symbolic")
+    stop_btn.set_sensitive(False)
+    ctrl_row.pack_start(start_btn, False, False, 0)
+    ctrl_row.pack_start(stop_btn, False, False, 0)
+    box.pack_start(ctrl_row, False, False, 0)
+
+    state = {"runner": None, "ok": 0, "repaired": 0, "failed": 0, "blocked": 0, "closed": False}
+
+    def _update_summary():
+        summary_lbl.set_text(
+            f"✓ {state['ok']} OK   ·   🔧 {state['repaired']} reparados   ·   "
+            f"⚠ {state['failed']} fallos   ·   🔒 {state['blocked']} bloqueados"
+        )
+
+    def _append_result_row(res):
+        row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row_box.set_margin_top(4)
+        row_box.set_margin_bottom(4)
+        row_box.set_margin_start(8)
+        row_box.set_margin_end(8)
+
+        badge = Gtk.Label()
+        bctx = badge.get_style_context()
+        bctx.add_class("wpe-badge")
+        if res.repaired:
+            badge.set_text("🔧 Reparado")
+            bctx.add_class("wpe-badge-ok")
+        elif res.state == compat.OK:
+            badge.set_text("✓ OK")
+            bctx.add_class("wpe-badge-ok")
+        elif res.state == compat.BLOCKED:
+            badge.set_text("🔒 Web")
+            bctx.add_class("wpe-badge-warn")
+        else:
+            badge.set_text("⚠ Falla")
+            bctx.add_class("wpe-badge-bad")
+        badge.set_valign(Gtk.Align.CENTER)
+        row_box.pack_start(badge, False, False, 0)
+
+        meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        t_lbl = Gtk.Label(xalign=0)
+        t_lbl.set_markup(f"<b>{GLib.markup_escape_text(res.title)}</b> <small>({GLib.markup_escape_text(res.wid)})</small>")
+        t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        meta.pack_start(t_lbl, False, False, 0)
+        if res.detail:
+            d_lbl = Gtk.Label(label=res.detail, xalign=0)
+            d_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            d_lbl.get_style_context().add_class("dim-label")
+            meta.pack_start(d_lbl, False, False, 0)
+        row_box.pack_start(meta, True, True, 0)
+
+        row = Gtk.ListBoxRow()
+        row.add(row_box)
+        listbox.prepend(row)
+        row.show_all()
+
+    def on_item_ui(done, total, res):
+        if state["closed"]:
+            return False
+        if res.repaired:
+            state["repaired"] += 1
+            state["ok"] += 1
+        elif res.state == compat.OK:
+            state["ok"] += 1
+        elif res.state == compat.BLOCKED:
+            state["blocked"] += 1
+        else:
+            state["failed"] += 1
+        progress.set_fraction(done / max(1, total))
+        progress.set_text(f"Comprobados {done}/{total}: {res.title[:36]}")
+        _update_summary()
+        _append_result_row(res)
+        # Refrescar badge de la tarjeta en la ventana principal en tiempo real
+        window.known_bad = load_known_bad()
+        window.compat_history = compat.load_history()
+        if hasattr(window, "_update_card_badge"):
+            window._update_card_badge(res.wid)
+        return False
+
+    def on_done_ui(results, cancelled):
+        state["runner"] = None
+        if state["closed"]:
+            return False
+        start_btn.set_sensitive(True)
+        scope_combo.set_sensitive(True)
+        repair_switch.set_sensitive(True)
+        stop_btn.set_sensitive(False)
+        suffix = " (detenida)" if cancelled else ""
+        progress.set_text(f"Completado{suffix}: {len(results)} fondos revisados")
+        if hasattr(window, "_toast"):
+            window._toast(
+                f"Comprobación terminada: {state['ok']} OK, {state['repaired']} reparados, {state['failed']} fallos",
+                "emblem-ok-symbolic",
+            )
+        return False
+
+    def on_start(_btn):
+        if state["runner"] is not None:
+            return
+        scope = scope_combo.get_active_id() or "untested"
+        targets = health_check.select_targets(
+            all_items, scope, load_known_bad(), compat.load_history(), hidden_ids
+        )
+        for child in list(listbox.get_children()):
+            listbox.remove(child)
+        state.update(ok=0, repaired=0, failed=0, blocked=0)
+        _update_summary()
+        if not targets:
+            progress.set_fraction(1.0)
+            progress.set_text("No hay fondos pendientes para este alcance")
+            return
+        start_btn.set_sensitive(False)
+        scope_combo.set_sensitive(False)
+        repair_switch.set_sensitive(False)
+        stop_btn.set_sensitive(True)
+        progress.set_fraction(0.0)
+        progress.set_text(f"Iniciando comprobación de {len(targets)} fondos…")
+        runner = health_check.HealthCheckRunner(
+            targets,
+            auto_repair=repair_switch.get_active(),
+            on_item=lambda d, t, r: GLib.idle_add(on_item_ui, d, t, r),
+            on_done=lambda rs, c: GLib.idle_add(on_done_ui, rs, c),
+        )
+        state["runner"] = runner
+        runner.start()
+
+    def on_stop(_btn):
+        if state["runner"] is not None:
+            state["runner"].cancel()
+            stop_btn.set_sensitive(False)
+            progress.set_text("Deteniendo tras el fondo actual…")
+
+    def on_close(*_args):
+        state["closed"] = True
+        if state["runner"] is not None:
+            state["runner"].cancel()
+        dialog.destroy()
+
+    start_btn.connect("clicked", on_start)
+    stop_btn.connect("clicked", on_stop)
+    dialog.add_button("Cerrar", Gtk.ResponseType.CLOSE)
+    dialog.connect("response", lambda _d, r: on_close() if r == Gtk.ResponseType.CLOSE else None)
+    dialog.connect("delete-event", lambda *_: (on_close(), True)[1])
+    dialog.show_all()
+    return dialog

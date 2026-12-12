@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from wpelib import config, profiles
+from wpelib import config, fullscreen_pause, profiles
 from wpelib.selection import eligible_ids
 
 import gi
@@ -157,6 +157,23 @@ def build_menu():
     pause_item.connect("activate", lambda *_: toggle_pause())
     menu.append(pause_item)
 
+    smart_pause_item = Gtk.CheckMenuItem(label="Pausa inteligente (juegos / pantalla completa)")
+    _syncing_sp = {"flag": False}
+
+    def on_smart_pause_toggled(item):
+        if _syncing_sp["flag"]:
+            return
+        enabled = item.get_active()
+        fullscreen_pause.save_smart_pause_settings({
+            "pause_on_fullscreen": enabled,
+            "pause_on_games": enabled,
+        })
+        if enabled:
+            fullscreen_pause.ensure_daemon_running()
+
+    smart_pause_item.connect("toggled", on_smart_pause_toggled)
+    menu.append(smart_pause_item)
+
     menu.append(Gtk.SeparatorMenuItem())
     quit_item = Gtk.MenuItem(label="Salir (solo el icono de bandeja)")
     quit_item.connect("activate", lambda *_: Gtk.main_quit())
@@ -165,6 +182,19 @@ def build_menu():
     def refresh_dynamic_items(*_args):
         paused = os.path.isfile(PAUSE_FILE)
         pause_item.set_label("Reanudar rotación" if paused else "Pausar rotación")
+
+        sp_cfg = fullscreen_pause.load_smart_pause_settings()
+        _syncing_sp["flag"] = True
+        smart_pause_item.set_active(bool(sp_cfg.get("pause_on_fullscreen") or sp_cfg.get("pause_on_games")))
+        _syncing_sp["flag"] = False
+
+        sp_state = fullscreen_pause.load_smart_pause_state()
+        sp_suffix = ""
+        if sp_state.get("paused_screens") and sp_state.get("reason"):
+            rlabel = {"game": "juego", "fullscreen": "pantalla completa", "battery": "batería"}.get(
+                sp_state["reason"], sp_state["reason"]
+            )
+            sp_suffix = f" · ⏸ {rlabel}"
 
         mons = detect_monitors() or monitors
         assigns = config.load_current_assignments(mons) if mons else {}
@@ -175,9 +205,9 @@ def build_menu():
                 if len(t) > 28:
                     t = t[:25] + "…"
                 parts.append(f"{mon}: {t}")
-            current_item.set_label("Ahora · " + " | ".join(parts))
+            current_item.set_label("Ahora · " + " | ".join(parts) + sp_suffix)
         else:
-            current_item.set_label("Ahora · Sin fondo activo")
+            current_item.set_label("Ahora · Sin fondo activo" + sp_suffix)
 
         state = config.load_ui_state()
         target = (
