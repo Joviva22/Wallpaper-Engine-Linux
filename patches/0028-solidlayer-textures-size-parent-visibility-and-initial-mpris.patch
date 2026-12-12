@@ -1,0 +1,241 @@
+From 719e0e68395a5729d7a33c376884d93ec0e66d29 Mon Sep 17 00:00:00 2001
+From: joviva <joviva@localhost>
+Date: Sat, 12 Dec 2026 12:28:55 +0100
+Subject: [PATCH] fix: solidlayer instance textures/size, parent visibility,
+ keyframe startpaused/relative, and initial MPRIS state
+
+---
+ .../Data/Model/DynamicValue.cpp               |  4 +-
+ src/WallpaperEngine/Data/Model/DynamicValue.h |  2 +
+ .../Data/Parsers/DynamicValueParser.cpp       |  2 +
+ .../Data/Parsers/ObjectParser.cpp             |  8 +++-
+ src/WallpaperEngine/Render/Objects/CImage.cpp | 27 +++++++++++++
+ src/WallpaperEngine/Render/Objects/CText.cpp  | 22 +++++++++++
+ .../Scripting/ScriptEngine.cpp                | 39 ++++++++++++-------
+ src/WallpaperEngine/Scripting/ScriptEngine.h  |  1 +
+ 8 files changed, 88 insertions(+), 17 deletions(-)
+
+diff --git a/src/WallpaperEngine/Data/Model/DynamicValue.cpp b/src/WallpaperEngine/Data/Model/DynamicValue.cpp
+index 23b964b..4b5de66 100644
+--- a/src/WallpaperEngine/Data/Model/DynamicValue.cpp
++++ b/src/WallpaperEngine/Data/Model/DynamicValue.cpp
+@@ -359,6 +359,7 @@ void DynamicValue::setAnimation (KeyframeAnimation animation) {
+     for (auto& ch : animation.channels) {
+ 	std::sort (ch.begin (), ch.end (), [] (const Keyframe& a, const Keyframe& b) { return a.frame < b.frame; });
+     }
++    animation.baseValue = this->m_vec4;
+     this->m_animation = std::move (animation);
+ }
+ 
+@@ -408,7 +409,8 @@ void DynamicValue::updateAnimation (float timeSeconds) {
+ 
+     const auto sampleChannel = [&] (size_t idx, float fallback) -> float {
+ 	if (idx < anim.channels.size () && !anim.channels[idx].empty ()) {
+-	    return evalChannel (anim.channels[idx], frame);
++	    const float sampled = evalChannel (anim.channels[idx], frame);
++	    return anim.relative ? (anim.baseValue[static_cast<glm::length_t> (idx)] + sampled) : sampled;
+ 	}
+ 	return fallback;
+     };
+diff --git a/src/WallpaperEngine/Data/Model/DynamicValue.h b/src/WallpaperEngine/Data/Model/DynamicValue.h
+index cbf9937..8e3e3dc 100644
+--- a/src/WallpaperEngine/Data/Model/DynamicValue.h
++++ b/src/WallpaperEngine/Data/Model/DynamicValue.h
+@@ -40,6 +40,8 @@ struct KeyframeAnimation {
+     float length = 0.0f;
+     KeyframeAnimationMode mode = KeyframeAnimationMode::Loop;
+     bool paused = false;
++    bool relative = false;
++    glm::vec4 baseValue { 0.0f };
+ };
+ 
+ struct ConditionInfo {
+diff --git a/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp b/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
+index 2404858..ce57e6e 100644
+--- a/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
+@@ -95,7 +95,9 @@ DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Propert
+ 		} else {
+ 		    anim.mode = KeyframeAnimationMode::Loop;
+ 		}
++		anim.paused = opts->optional ("startpaused", false);
+ 	    }
++	    anim.relative = animJson.optional ("relative", false);
+ 
+ 	    const auto parseHandle = [] (const json& kfJson, const char* key) -> KeyframeHandle {
+ 		KeyframeHandle handle;
+diff --git a/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp b/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
+index 6b5b0bf..0487003 100644
+--- a/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
+@@ -216,14 +216,18 @@ ObjectParser::parseImage (const JSON& it, const Project& project, ObjectData bas
+ 
+ 	if (instanceTextures.has_value ()) {
+ 	    const auto parsed = TextureParser::parseTextureMap (*instanceTextures);
+-	    firstPass.textures.insert (parsed.begin (), parsed.end ());
++	    for (const auto& [slot, tex] : parsed) {
++		firstPass.textures.insert_or_assign (slot, tex);
++	    }
+ 	}
+ 
+ 	const auto instanceUserTextures = instance->optional ("usertextures");
+ 
+ 	if (instanceUserTextures.has_value ()) {
+ 	    const auto parsed = TextureParser::parseTextureMap (*instanceUserTextures);
+-	    firstPass.usertextures.insert (parsed.begin (), parsed.end ());
++	    for (const auto& [slot, tex] : parsed) {
++		firstPass.usertextures.insert_or_assign (slot, tex);
++	    }
+ 	}
+     }
+ 
+diff --git a/src/WallpaperEngine/Render/Objects/CImage.cpp b/src/WallpaperEngine/Render/Objects/CImage.cpp
+index 0d5dada..7013122 100644
+--- a/src/WallpaperEngine/Render/Objects/CImage.cpp
++++ b/src/WallpaperEngine/Render/Objects/CImage.cpp
+@@ -1411,6 +1411,30 @@ void CImage::render () {
+ 	return;
+     }
+ 
++    // Respect ancestor visibility: hiding a parent group/layer hides its children
++    {
++	constexpr int kMaxParentDepth = 32;
++	const Object* cur = &this->getImage ();
++	for (int depth = 0; depth < kMaxParentDepth && cur->parent.has_value (); depth++) {
++	    const auto* parentObj = this->getScene ().getObject (cur->parent.value ());
++	    if (parentObj == nullptr) {
++		break;
++	    }
++	    cur = &parentObj->getObject ();
++	    if (cur->is<Image> ()) {
++		if (!cur->as<Image> ()->visible->value->getBool ()) {
++		    return;
++		}
++	    } else if (cur->is<Text> ()) {
++		if (!cur->as<Text> ()->visible->value->getBool ()) {
++		    return;
++		}
++	    } else if (cur->groupVisible && cur->groupVisible->value && !cur->groupVisible->value->getBool ()) {
++		return;
++	    }
++	}
++    }
++
+     glColorMask (true, true, true, true);
+ 
+     // Refresh cached color4 (color + alpha) so pointer-bound g_Color4 reflects animations/scripts
+@@ -1637,6 +1661,9 @@ void CImage::updateScreenSpacePosition () {
+ const Image& CImage::getImage () const { return this->m_image; }
+ 
+ glm::vec2 CImage::getSize () const {
++    if (this->m_image.model->solidlayer && this->m_image.size.x > 0.0f && this->m_image.size.y > 0.0f) {
++	return this->m_image.size;
++    }
+     if (this->m_texture == nullptr) {
+ 	return this->getImage ().size;
+     }
+diff --git a/src/WallpaperEngine/Render/Objects/CText.cpp b/src/WallpaperEngine/Render/Objects/CText.cpp
+index e26cb3e..530066c 100644
+--- a/src/WallpaperEngine/Render/Objects/CText.cpp
++++ b/src/WallpaperEngine/Render/Objects/CText.cpp
+@@ -443,6 +443,28 @@ void CText::render () {
+     if (!m_text.visible->value->getBool ()) {
+ 	return;
+     }
++    {
++	constexpr int kMaxParentDepth = 32;
++	const WallpaperEngine::Data::Model::Object* cur = &m_text;
++	for (int depth = 0; depth < kMaxParentDepth && cur->parent.has_value (); depth++) {
++	    const auto* parentObj = getScene ().getObject (cur->parent.value ());
++	    if (parentObj == nullptr) {
++		break;
++	    }
++	    cur = &parentObj->getObject ();
++	    if (cur->is<WallpaperEngine::Data::Model::Image> ()) {
++		if (!cur->as<WallpaperEngine::Data::Model::Image> ()->visible->value->getBool ()) {
++		    return;
++		}
++	    } else if (cur->is<WallpaperEngine::Data::Model::Text> ()) {
++		if (!cur->as<WallpaperEngine::Data::Model::Text> ()->visible->value->getBool ()) {
++		    return;
++		}
++	    } else if (cur->groupVisible && cur->groupVisible->value && !cur->groupVisible->value->getBool ()) {
++		return;
++	    }
++	}
++    }
+ 
+ #if !NDEBUG
+     std::string str = "Text " + this->getObject ().name + " (" + std::to_string (this->getObject ().id) + ")";
+diff --git a/src/WallpaperEngine/Scripting/ScriptEngine.cpp b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+index ea87941..c5ca5ba 100644
+--- a/src/WallpaperEngine/Scripting/ScriptEngine.cpp
++++ b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+@@ -792,20 +792,7 @@ void ScriptEngine::tick () {
+     // run intervals and refresh live audio spectrum buffers
+     this->m_engineObject->tick ();
+ 
+-    // dispatch any queued MPRIS media update safely on the main JS thread
+-    std::optional<Media::MediaSource::MediaInfo> pendingMedia;
+-    {
+-	std::lock_guard<std::mutex> lock (this->m_mediaMutex);
+-	if (this->m_pendingMediaUpdate.has_value ()) {
+-	    pendingMedia = std::move (this->m_pendingMediaUpdate);
+-	    this->m_pendingMediaUpdate.reset ();
+-	}
+-    }
+-    if (pendingMedia.has_value ()) {
+-	this->notifyMediaUpdate (*pendingMedia);
+-    }
+-
+-    // Run deferred init() across all modules in scene insertion order before any update() runs
++    // Run deferred init() across all modules in scene insertion order before any media events or update() run
+     for (const auto& key : this->m_scriptModuleOrder) {
+ 	auto it = this->m_scriptModules.find (key);
+ 	if (it == this->m_scriptModules.end ()) {
+@@ -836,6 +823,30 @@ void ScriptEngine::tick () {
+ 	JS_FreeValue (this->m_context, initArgs[0]);
+     }
+ 
++    // dispatch any queued MPRIS media update safely on the main JS thread;
++    // on the first tick with no active media player, emit an initial Stopped state
++    // so media widgets hide cleanly until playback actually starts.
++    std::optional<Media::MediaSource::MediaInfo> pendingMedia;
++    {
++	std::lock_guard<std::mutex> lock (this->m_mediaMutex);
++	if (this->m_pendingMediaUpdate.has_value ()) {
++	    pendingMedia = std::move (this->m_pendingMediaUpdate);
++	    this->m_pendingMediaUpdate.reset ();
++	}
++    }
++    if (pendingMedia.has_value ()) {
++	this->m_initialMediaDispatched = true;
++	this->notifyMediaUpdate (*pendingMedia);
++    } else if (!this->m_initialMediaDispatched) {
++	this->m_initialMediaDispatched = true;
++	Media::MediaSource::MediaInfo initial {};
++	initial.available = false;
++	initial.playbackState = Media::MediaSource::PlaybackState::Stopped;
++	initial.position = 0.0;
++	initial.duration = 0.0;
++	this->notifyMediaUpdate (initial);
++    }
++
+     // run all update methods in scene insertion order
+     for (const auto& key : this->m_scriptModuleOrder) {
+ 	auto it = this->m_scriptModules.find (key);
+diff --git a/src/WallpaperEngine/Scripting/ScriptEngine.h b/src/WallpaperEngine/Scripting/ScriptEngine.h
+index 1c8636a..46287cd 100644
+--- a/src/WallpaperEngine/Scripting/ScriptEngine.h
++++ b/src/WallpaperEngine/Scripting/ScriptEngine.h
+@@ -173,6 +173,7 @@ private:
+     glm::vec3 m_cachedSecondaryColor { 0.0f, 0.0f, 0.0f };
+     glm::vec3 m_cachedTertiaryColor { 0.25f, 0.25f, 0.25f };
+     glm::vec3 m_cachedHighContrastColor { 1.0f, 1.0f, 1.0f };
++    bool m_initialMediaDispatched = false;
+ 
+     ScriptLayerHandle m_nextLayerId = 1;
+     bool m_layerRegistryReady = false;
+-- 
+2.56.1
+
