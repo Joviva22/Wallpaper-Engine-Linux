@@ -1,0 +1,283 @@
+diff --git a/src/WallpaperEngine/Data/Parsers/EffectParser.cpp b/src/WallpaperEngine/Data/Parsers/EffectParser.cpp
+index d3d9450..5e13f20 100644
+--- a/src/WallpaperEngine/Data/Parsers/EffectParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/EffectParser.cpp
+@@ -10,8 +10,54 @@
+ using namespace WallpaperEngine::Data::Parsers;
+ using namespace WallpaperEngine::Data::Model;
+ 
++namespace {
++// Some Workshop effect.json files contain trailing commas before ']' or '}' (valid in WE's JSON reader).
++std::string stripTrailingJsonCommas (const std::string& src) {
++    std::string out;
++    out.reserve (src.size ());
++    bool inString = false;
++    bool escaped = false;
++    for (size_t i = 0; i < src.size (); i++) {
++	const char c = src[i];
++	if (inString) {
++	    out.push_back (c);
++	    if (escaped) {
++		escaped = false;
++	    } else if (c == '\\') {
++		escaped = true;
++	    } else if (c == '"') {
++		inString = false;
++	    }
++	    continue;
++	}
++	if (c == '"') {
++	    inString = true;
++	    out.push_back (c);
++	    continue;
++	}
++	if (c == ',') {
++	    size_t j = i + 1;
++	    while (j < src.size () && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n')) {
++		j++;
++	    }
++	    if (j < src.size () && (src[j] == ']' || src[j] == '}')) {
++		continue;
++	    }
++	}
++	out.push_back (c);
++    }
++    return out;
++}
++} // namespace
++
+ EffectUniquePtr EffectParser::load (const Project& project, const std::string& filename) {
+-    const auto effectJson = JSON::parse (project.assetLocator->readString (filename));
++    const std::string raw = project.assetLocator->readString (filename);
++    JSON effectJson;
++    try {
++	effectJson = JSON::parse (raw);
++    } catch (const nlohmann::json::parse_error&) {
++	effectJson = JSON::parse (stripTrailingJsonCommas (raw));
++    }
+ 
+     return parse (effectJson, project);
+ }
+diff --git a/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp b/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
+index 55e1a84..07f3dea 100644
+--- a/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
+@@ -69,13 +69,13 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
+ 	return parseImage (it, project, std::move (basedata), *imageIt);
+     } else if (soundIt != it.end () && soundIt->is_array ()) {
+ 	return parseSound (it, std::move (basedata));
+-    } else if (particleIt != it.end ()) {
++    } else if (particleIt != it.end () && particleIt->is_string ()) {
+ 	return parseParticle (it, project, std::move (basedata));
+-    } else if (textIt != it.end ()) {
++    } else if (textIt != it.end () && !textIt->is_null ()) {
+ 	return parseText (it, project, std::move (basedata));
+     } else if (lightIt != it.end () && lightIt->is_string ()) {
+ 	return parseLight (it, project, std::move (basedata), lightIt->get<std::string> ());
+-    } else if (shapeIt != it.end ()) {
++    } else if (shapeIt != it.end () && !shapeIt->is_null ()) {
+ 	sLog.error ("VolumeLight objects are not supported yet");
+     } else {
+ 	if (!it.optional ("solid", false)) {
+@@ -123,6 +123,23 @@ SoundUniquePtr ObjectParser::parseSound (const JSON& it, ObjectData base) {
+ }
+ 
+ TextUniquePtr ObjectParser::parseText (const JSON& it, const Project& project, ObjectData base) {
++    int padding = 0;
++    if (const auto padIt = it.find ("padding"); padIt != it.end () && !padIt->is_null ()) {
++	if (padIt->is_number ()) {
++	    padding = static_cast<int> (padIt->get<double> ());
++	} else if (padIt->is_string ()) {
++	    try {
++		std::istringstream iss (padIt->get<std::string> ());
++		double first = 0.0;
++		if (iss >> first) {
++		    padding = static_cast<int> (first);
++		}
++	    } catch (const std::exception&) {
++		padding = 0;
++	    }
++	}
++    }
++
+     return std::make_unique<Text> (
+ 	std::move (base),
+ 	TextData {
+@@ -136,7 +153,7 @@ TextUniquePtr ObjectParser::parseText (const JSON& it, const Project& project, O
+ 	    .visible = it.user ("visible", project.properties, true),
+ 	    .alignment = it.optional ("horizontalalign", it.optional ("alignment", std::string ("center"))),
+ 	    .verticalalign = it.optional ("verticalalign", std::string ("center")),
+-	    .padding = it.optional ("padding", 0),
++	    .padding = padding,
+ 	}
+     );
+ }
+diff --git a/src/WallpaperEngine/Data/Parsers/PropertyParser.cpp b/src/WallpaperEngine/Data/Parsers/PropertyParser.cpp
+index d09591d..a19f786 100644
+--- a/src/WallpaperEngine/Data/Parsers/PropertyParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/PropertyParser.cpp
+@@ -45,8 +45,48 @@ PropertySharedPtr PropertyParser::parse (const JSON& it, const std::string& name
+     return nullptr;
+ }
+ 
++namespace {
++std::string comboValueToString (const JSON& val) {
++    if (val.is_string ()) {
++	return val.get<std::string> ();
++    }
++    if (val.is_boolean ()) {
++	return val.get<bool> () ? "true" : "false";
++    }
++    if (val.is_number_integer ()) {
++	return std::to_string (val.get<int64_t> ());
++    }
++    if (val.is_number_unsigned ()) {
++	return std::to_string (val.get<uint64_t> ());
++    }
++    if (val.is_number_float ()) {
++	return val.dump ();
++    }
++    return val.dump ();
++}
++
++float jsonToFloat (const JSON& it, const std::string& key, float defaultValue) {
++    const auto found = it.find (key);
++    if (found == it.end () || found->is_null ()) {
++	return defaultValue;
++    }
++    if (found->is_number ()) {
++	return found->get<float> ();
++    }
++    if (found->is_string ()) {
++	try {
++	    return std::stof (found->get<std::string> ());
++	} catch (const std::exception&) {
++	    return defaultValue;
++	}
++    }
++    return defaultValue;
++}
++} // namespace
++
+ PropertySharedPtr PropertyParser::parseCombo (const JSON& it, const std::string& name) {
+     std::map<std::string, std::string> optionsMap = {};
++    std::vector<std::string> orderedValues = {};
+ 
+     const auto options = it.require ("options", "Combo property must have options");
+ 
+@@ -55,19 +95,34 @@ PropertySharedPtr PropertyParser::parseCombo (const JSON& it, const std::string&
+     }
+ 
+     for (auto& cur : options) {
+-	if (!cur.is_object ()) {
+-	    continue;
++	if (cur.is_object ()) {
++	    const auto valIt = cur.find ("value");
++	    const auto lblIt = cur.find ("label");
++	    if (valIt == cur.end () || valIt->is_null ()) {
++		continue;
++	    }
++	    const std::string optVal = comboValueToString (*valIt);
++	    const std::string optLbl
++		= (lblIt != cur.end () && !lblIt->is_null ()) ? comboValueToString (*lblIt) : optVal;
++	    optionsMap.emplace (optVal, optLbl);
++	    orderedValues.push_back (optVal);
++	} else if (!cur.is_null ()) {
++	    const std::string optVal = comboValueToString (cur);
++	    optionsMap.emplace (optVal, optVal);
++	    orderedValues.push_back (optVal);
+ 	}
+-
+-	const auto value = cur.require ("value", "Combo option must have a value");
+-
+-	optionsMap.emplace (
+-	    value.is_number () ? std::to_string (value.get<int> ()) : value.get<std::string> (),
+-	    cur.require ("label", "Combo option must have a label")
+-	);
+     }
+ 
+-    const auto value = it.require ("value", "Combo property must have a value");
++    std::string selectedValue;
++    const auto valIt = it.find ("value");
++    if (valIt != it.end () && !valIt->is_null ()) {
++	selectedValue = comboValueToString (*valIt);
++    } else if (!orderedValues.empty ()) {
++	const int idx = it.optional ("index", 0);
++	selectedValue = (idx >= 0 && static_cast<size_t> (idx) < orderedValues.size ())
++	    ? orderedValues[static_cast<size_t> (idx)]
++	    : orderedValues.front ();
++    }
+ 
+     return std::make_shared<PropertyCombo> (
+ 	PropertyData {
+@@ -75,7 +130,7 @@ PropertySharedPtr PropertyParser::parseCombo (const JSON& it, const std::string&
+ 	    .text = it.optional<std::string> ("text", ""),
+ 	},
+ 	ComboData { .values = optionsMap },
+-	value.is_number () ? std::to_string (value.get<int> ()) : value.get<std::string> ()
++	selectedValue
+     );
+ }
+ 
+@@ -106,11 +161,11 @@ PropertySharedPtr PropertyParser::parseSlider (const JSON& it, const std::string
+ 	    .text = it.optional<std::string> ("text", ""),
+ 	},
+ 	SliderData {
+-	    .min = it.optional ("min", 0.0f),
+-	    .max = it.optional ("max", 0.0f),
+-	    .step = it.optional ("step", 0.0f),
++	    .min = jsonToFloat (it, "min", 0.0f),
++	    .max = jsonToFloat (it, "max", 0.0f),
++	    .step = jsonToFloat (it, "step", 0.0f),
+ 	},
+-	it.require ("value", "Property must have a value")
++	jsonToFloat (it, "value", 0.0f)
+     );
+ }
+ 
+diff --git a/src/WallpaperEngine/Data/Parsers/WallpaperParser.cpp b/src/WallpaperEngine/Data/Parsers/WallpaperParser.cpp
+index c108a0d..506c0ff 100644
+--- a/src/WallpaperEngine/Data/Parsers/WallpaperParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/WallpaperParser.cpp
+@@ -25,8 +25,26 @@ SceneUniquePtr WallpaperParser::parseScene (const JSON& file, Project& project)
+     const auto scene = JSON::parse (project.assetLocator->readString (file));
+     const auto camera = scene.require ("camera", "Scenes must have a camera section");
+     const auto general = scene.require ("general", "Scenes must have a general section");
+-    const auto projection
+-	= general.require ("orthogonalprojection", "General section must have orthogonal projection info");
++    const auto projectionOpt = general.optional ("orthogonalprojection");
++    bool projectionAuto = true;
++    int projectionWidth = 0;
++    int projectionHeight = 0;
++    if (projectionOpt.has_value () && projectionOpt->is_object ()) {
++	const auto& projection = *projectionOpt;
++	if (!projection.optional ("auto", false)) {
++	    const auto wIt = projection.find ("width");
++	    const auto hIt = projection.find ("height");
++	    if (wIt != projection.end () && hIt != projection.end () && wIt->is_number () && hIt->is_number ()) {
++		const int w = static_cast<int> (wIt->get<double> ());
++		const int h = static_cast<int> (hIt->get<double> ());
++		if (w > 0 && h > 0) {
++		    projectionAuto = false;
++		    projectionWidth = w;
++		    projectionHeight = h;
++		}
++	    }
++	}
++    }
+     const auto objects = scene.require ("objects", "Scenes must have an objects section");
+     const auto& properties = project.properties;
+ 
+@@ -69,9 +87,9 @@ SceneUniquePtr WallpaperParser::parseScene (const JSON& file, Project& project)
+                     .up = camera.require <glm::vec3> ("up", "Camera must have an up position"),
+                 },
+                 .projection = {
+-                    .width  = projection.optional ("auto", false) ? 0 : projection.require <int> ("width",  "Projection must have a width"),
+-                    .height = projection.optional ("auto", false) ? 0 : projection.require <int> ("height", "Projection must have a height"),
+-                    .isAuto = projection.optional ("auto", false),
++                    .width  = projectionWidth,
++                    .height = projectionHeight,
++                    .isAuto = projectionAuto,
+                     .nearz = camera.user ("nearz", properties, 0.0f),
+                     .farz = camera.user ("farz", properties, 1000.0f),
+                     .fov = camera.user ("fov", properties, 50.0f)

@@ -1,0 +1,306 @@
+diff --git a/src/WallpaperEngine/Render/Shaders/ShaderUnit.cpp b/src/WallpaperEngine/Render/Shaders/ShaderUnit.cpp
+index 8732d1e..26bf23a 100644
+--- a/src/WallpaperEngine/Render/Shaders/ShaderUnit.cpp
++++ b/src/WallpaperEngine/Render/Shaders/ShaderUnit.cpp
+@@ -78,6 +78,54 @@ void ShaderUnit::preprocess () {
+     this->m_preprocessed = this->m_content;
+     this->m_includes = "";
+ 
++    // Sanitize common HLSL preprocessor quirks that glslang rejects:
++    //  1) Trailing semicolons on #if/#elif directives (e.g. `#elif AUDIOSAMPLES == 32;`)
++    //  2) Runtime uniform member accesses in #if (e.g. `#if g_Texture0Resolution.x < ...`),
++    //     which HLSL evaluates as 0 whereas glslang fails with unexpected tokens.
++    {
++	std::string cleaned;
++	cleaned.reserve (this->m_preprocessed.size ());
++	size_t lineStart = 0;
++	while (lineStart < this->m_preprocessed.size ()) {
++	    size_t lineEnd = this->m_preprocessed.find ('\n', lineStart);
++	    bool hasNewline = (lineEnd != std::string::npos);
++	    if (!hasNewline) {
++		lineEnd = this->m_preprocessed.size ();
++	    }
++	    std::string line = this->m_preprocessed.substr (lineStart, lineEnd - lineStart);
++	    std::string trimmed = line;
++	    size_t firstNonWs = trimmed.find_first_not_of (" \t");
++	    if (firstNonWs != std::string::npos && trimmed[firstNonWs] == '#') {
++		std::string dir = trimmed.substr (firstNonWs);
++		bool isIf = (dir.rfind ("#if ", 0) == 0 || dir.rfind ("#if\t", 0) == 0);
++		bool isElif = (dir.rfind ("#elif ", 0) == 0 || dir.rfind ("#elif\t", 0) == 0);
++		if (isIf || isElif) {
++		    size_t commentPos = line.find ("//");
++		    std::string codePart = (commentPos == std::string::npos) ? line : line.substr (0, commentPos);
++		    std::string commentPart = (commentPos == std::string::npos) ? "" : line.substr (commentPos);
++		    // Strip trailing whitespace / CR / stray semicolons from directive expression
++		    while (!codePart.empty ()
++			   && (codePart.back () == ' ' || codePart.back () == '\t' || codePart.back () == '\r'
++			       || codePart.back () == ';')) {
++			codePart.pop_back ();
++		    }
++		    // Replace invalid runtime member access (e.g. g_Texture0Resolution.x) in #if/#elif
++		    if (codePart.find ('.') != std::string::npos) {
++			line = std::string (firstNonWs, ' ') + (isIf ? "#if 0" : "#elif 0");
++		    } else {
++			line = codePart + commentPart;
++		    }
++		}
++	    }
++	    cleaned += line;
++	    if (hasNewline) {
++		cleaned += '\n';
++	    }
++	    lineStart = hasNewline ? lineEnd + 1 : lineEnd;
++	}
++	this->m_preprocessed = std::move (cleaned);
++    }
++
+     this->preprocessIncludes ();
+     this->preprocessRequires ();
+     this->preprocessVariables ();
+@@ -133,21 +181,130 @@ void ShaderUnit::preprocessVariables () {
+     }
+ }
+ 
++namespace {
++// Collect active preprocessor #if/#ifdef/#ifndef guards enclosing `targetPos` in `source`.
++std::vector<std::string> collectPreprocessorGuards (const std::string& source, size_t targetPos) {
++    struct GuardFrame {
++	std::string expr;
++	bool valid = true;
++    };
++    std::vector<GuardFrame> stack;
++    bool inBlockComment = false;
++    size_t pos = 0;
++
++    while (pos < targetPos && pos < source.size ()) {
++	size_t lineEnd = source.find ('\n', pos);
++	if (lineEnd == std::string::npos || lineEnd > targetPos) {
++	    lineEnd = targetPos;
++	}
++	std::string line = source.substr (pos, lineEnd - pos);
++	pos = (lineEnd < source.size () && source[lineEnd] == '\n') ? lineEnd + 1 : lineEnd;
++
++	// Strip block comments and line comments from this line
++	std::string stripped;
++	stripped.reserve (line.size ());
++	for (size_t i = 0; i < line.size ();) {
++	    if (inBlockComment) {
++		if (i + 1 < line.size () && line[i] == '*' && line[i + 1] == '/') {
++		    inBlockComment = false;
++		    i += 2;
++		} else {
++		    i++;
++		}
++	    } else if (i + 1 < line.size () && line[i] == '/' && line[i + 1] == '/') {
++		break;
++	    } else if (i + 1 < line.size () && line[i] == '/' && line[i + 1] == '*') {
++		inBlockComment = true;
++		i += 2;
++	    } else {
++		stripped.push_back (line[i++]);
++	    }
++	}
++
++	size_t first = stripped.find_first_not_of (" \t");
++	if (first == std::string::npos || stripped[first] != '#') {
++	    continue;
++	}
++	std::string rest = stripped.substr (first + 1);
++	size_t dirStart = rest.find_first_not_of (" \t");
++	if (dirStart == std::string::npos) {
++	    continue;
++	}
++	rest = rest.substr (dirStart);
++	size_t dirEnd = rest.find_first_of (" \t\r(");
++	std::string dir = (dirEnd == std::string::npos) ? rest : rest.substr (0, dirEnd);
++	std::string arg = (dirEnd == std::string::npos) ? "" : rest.substr (dirEnd);
++	while (!arg.empty () && (arg.front () == ' ' || arg.front () == '\t')) {
++	    arg.erase (arg.begin ());
++	}
++	while (!arg.empty () && (arg.back () == ' ' || arg.back () == '\t' || arg.back () == '\r')) {
++	    arg.pop_back ();
++	}
++
++	if (dir == "if") {
++	    stack.push_back ({ arg, !arg.empty () });
++	} else if (dir == "ifdef") {
++	    stack.push_back ({ "defined(" + arg + ")", !arg.empty () });
++	} else if (dir == "ifndef") {
++	    stack.push_back ({ "!defined(" + arg + ")", !arg.empty () });
++	} else if (dir == "elif") {
++	    if (!stack.empty ()) {
++		stack.back ().expr = "!(" + stack.back ().expr + ") && (" + arg + ")";
++		stack.back ().valid = stack.back ().valid && !arg.empty ();
++	    }
++	} else if (dir == "else") {
++	    if (!stack.empty ()) {
++		stack.back ().expr = "!(" + stack.back ().expr + ")";
++	    }
++	} else if (dir == "endif") {
++	    if (!stack.empty ()) {
++		stack.pop_back ();
++	    }
++	}
++    }
++
++    std::vector<std::string> guards;
++    for (const auto& frame : stack) {
++	if (frame.valid && !frame.expr.empty ()) {
++	    guards.push_back (frame.expr);
++	}
++    }
++    return guards;
++}
++
++bool isCommentedOnLine (const std::string& source, size_t pos) {
++    size_t lineStart = source.rfind ('\n', pos);
++    lineStart = (lineStart == std::string::npos) ? 0 : lineStart + 1;
++    size_t slash = source.find ("//", lineStart);
++    return slash != std::string::npos && slash < pos;
++}
++} // namespace
++
+ void ShaderUnit::preprocessIncludes () {
+     size_t start = 0, end = 0;
+     // prepare the include content
+     while ((start = this->m_preprocessed.find ("#include", end)) != std::string::npos) {
++	if (isCommentedOnLine (this->m_preprocessed, start)) {
++	    end = start + 8;
++	    continue;
++	}
+ 	// TODO: CHECK FOR ERRORS HERE, MALFORMED INCLUDES WILL NOT BE PROPERLY HANDLED
+ 	const size_t quoteStart = this->m_preprocessed.find_first_of ('"', start) + 1;
+ 	const size_t quoteEnd = this->m_preprocessed.find_first_of ('"', quoteStart);
+ 	const std::string filename = this->m_preprocessed.substr (quoteStart, quoteEnd - quoteStart);
+ 
++	// Preserve any enclosing #if/#ifdef/#ifndef guards when hoisting the include
++	const auto guards = collectPreprocessorGuards (this->m_preprocessed, start);
++
+ 	// some includes might not be present
+ 	// and that should not be treated as an error mainly because these could come from
+ 	// commented out content
+ 	std::string content;
+ 
+ 	try {
++	    for (const auto& g : guards) {
++		content += "#if (" + g + ")\n";
++	    }
+ 	    content += "// begin of include from file ";
+ 	    content += filename;
+ 	    content += "\n";
+@@ -155,6 +312,9 @@ void ShaderUnit::preprocessIncludes () {
+ 	    content += "\n// end of included from file ";
+ 	    content += filename;
+ 	    content += "\n";
++	    for (size_t i = 0; i < guards.size (); i++) {
++		content += "#endif\n";
++	    }
+ 	} catch (AssetLoadException&) {
+ 	    content += "// tried including file ";
+ 	    content += filename;
+@@ -458,7 +618,46 @@ std::string ShaderUnit::generateLightingV1 () const {
+ }
+ 
+ std::string ShaderUnit::applyLinkedVaryingCompatibility (std::string source) const {
+-    if (this->m_type != GLSLContext::UnitType_Vertex || this->m_link == nullptr) {
++    if (this->m_link == nullptr) {
++	return source;
++    }
++
++    if (this->m_type == GLSLContext::UnitType_Fragment) {
++	// HLSL allows a vertex shader to output float4 v_TexCoord while the fragment shader
++	// reads float2 v_TexCoord (truncating to .xy). In GLSL the types must match across stages,
++	// so keep a vec4 varying input and copy .xy into a mutable vec2 global at the top of main().
++	const std::regex vertexVec4Varying (R"(\bvarying\s+vec4\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)");
++	std::smatch varyingMatch;
++	const std::string& linked = this->m_link->m_preprocessed;
++	size_t linkedOffset = 0;
++
++	while (std::regex_search (linked.cbegin () + linkedOffset, linked.cend (), varyingMatch, vertexVec4Varying)) {
++	    const std::string name = varyingMatch[1].str ();
++	    linkedOffset += varyingMatch.position () + varyingMatch.length ();
++
++	    const std::regex fragVec4Decl ("\\bvarying\\s+vec4\\s+" + name + "\\s*;");
++	    if (std::regex_search (source, fragVec4Decl)) {
++		continue;
++	    }
++
++	    const std::regex fragVec2Decl ("\\bvarying\\s+vec2\\s+" + name + "\\s*;");
++	    if (!std::regex_search (source, fragVec2Decl)) {
++		continue;
++	    }
++
++	    const std::string hidden = "_wpe_in_" + name;
++	    source = std::regex_replace (source, fragVec2Decl, "varying vec4 " + hidden + ";\nvec2 " + name + ";");
++
++	    const std::regex mainOpen (R"((\bvoid\s+main\s*\(\s*\)\s*\{))");
++	    source = std::regex_replace (
++		source, mainOpen, "$1\n    " + name + " = " + hidden + ".xy;", std::regex_constants::format_first_only
++	    );
++	}
++
++	return source;
++    }
++
++    if (this->m_type != GLSLContext::UnitType_Vertex) {
+ 	return source;
+     }
+ 
+@@ -500,21 +699,37 @@ std::string ShaderUnit::applyFragmentTexCoordCompatibility (std::string source)
+ 	return source;
+     }
+ 
+-    const std::regex texCoordBeforeCast2 (R"(\bv_TexCoord\b(\s*[-+*/]\s*CAST2\s*\())");
+-    const std::regex cast2BeforeTexCoord (R"((CAST2\s*\([^)]+\)\s*[-+*/]\s*)\bv_TexCoord\b)");
++    const std::regex texCoordBeforeVec2 (R"(\bv_TexCoord\b(\s*[-+*/]\s*(?:CAST2|vec2)\s*\())");
++    const std::regex vec2BeforeTexCoord (R"(((?:CAST2|vec2)\s*\([^)]+\)\s*[-+*/]\s*)\bv_TexCoord\b)");
+ 
+     const std::regex wideTexCoordDecl (R"(\bvarying\s+vec[34]\s+v_TexCoord\s*;)");
+-    if (!std::regex_search (source, wideTexCoordDecl)
+-	|| (!std::regex_search (source, texCoordBeforeCast2) && !std::regex_search (source, cast2BeforeTexCoord))) {
+-	return source;
++    if (std::regex_search (source, wideTexCoordDecl)
++	&& (std::regex_search (source, texCoordBeforeVec2) || std::regex_search (source, vec2BeforeTexCoord))) {
++	const std::string original = source;
++	source = std::regex_replace (source, texCoordBeforeVec2, "v_TexCoord.xy$1");
++	source = std::regex_replace (source, vec2BeforeTexCoord, "$1v_TexCoord.xy");
++
++	if (source != original) {
++	    sLog.out ("Applied fragment TexCoord vec2 compatibility in ", this->m_file);
++	}
+     }
+ 
+-    const std::string original = source;
+-    source = std::regex_replace (source, texCoordBeforeCast2, "v_TexCoord.xy$1");
+-    source = std::regex_replace (source, cast2BeforeTexCoord, "$1v_TexCoord.xy");
+-
+-    if (source != original) {
+-	sLog.out ("Applied fragment TexCoord vec2 compatibility in ", this->m_file);
++    // Some HLSL-authored fragment shaders mutate `v_TexCoord` directly (illegal for GLSL `in`).
++    // Shadow it with a mutable global initialized in main() when an assignment to v_TexCoord is present,
++    // provided there is only one varying v_TexCoord declaration (skip conditional #if/#else vec4/vec2 pairs).
++    const std::regex fragTexCoordDecl (R"(\bvarying\s+(vec[234])\s+v_TexCoord\s*;)");
++    const std::regex fragTexCoordMutation (R"(\bv_TexCoord(?:\.[xyzwrgba]+)?\s*(?:[+*/-]?=(?!=)|\+\+|--))");
++    auto declBegin = std::sregex_iterator (source.begin (), source.end (), fragTexCoordDecl);
++    auto declEnd = std::sregex_iterator ();
++    if (std::distance (declBegin, declEnd) == 1 && std::regex_search (source, fragTexCoordMutation)) {
++	const std::string vecType = (*declBegin)[1].str ();
++	source = std::regex_replace (
++	    source, fragTexCoordDecl, "varying " + vecType + " _wpe_in_v_TexCoord;\n" + vecType + " v_TexCoord;"
++	);
++	const std::regex mainOpen (R"((\bvoid\s+main\s*\(\s*\)\s*\{))");
++	source = std::regex_replace (
++	    source, mainOpen, "$1\n    v_TexCoord = _wpe_in_v_TexCoord;", std::regex_constants::format_first_only
++	);
+     }
+ 
+     return source;
+@@ -599,7 +814,7 @@ void ShaderUnit::parseParameterConfiguration (
+ 	parameter = new Variables::ShaderVariableVector2 (VectorBuilder::parse<glm::vec2> (*defvalue));
+     } else if (type == "float") {
+ 	if (defvalue->is_string ()) {
+-	    parameter = new Variables::ShaderVariableFloat (std::stoi (defvalue->get<std::string> ()));
++	    parameter = new Variables::ShaderVariableFloat (std::stof (defvalue->get<std::string> ()));
+ 	} else {
+ 	    parameter = new Variables::ShaderVariableFloat (defvalue->get<float> ());
+ 	}

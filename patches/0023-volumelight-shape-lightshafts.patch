@@ -1,0 +1,66 @@
+From 54c924b5c3d9083331f56251c4b909435f04ad53 Mon Sep 17 00:00:00 2001
+From: joviva <joviva@localhost>
+Date: Sat, 12 Dec 2026 00:36:23 +0100
+Subject: [PATCH 23/23] Support basic VolumeLight shape layers with lightshafts
+ effect
+
+---
+ src/WallpaperEngine/Data/Parsers/ObjectParser.cpp |  8 +++++++-
+ src/WallpaperEngine/Render/Objects/CImage.cpp     | 15 ++++++++++++++-
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp b/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
+index 07f3dea..fa1f0d0 100644
+--- a/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
+@@ -76,7 +76,13 @@ ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
+     } else if (lightIt != it.end () && lightIt->is_string ()) {
+ 	return parseLight (it, project, std::move (basedata), lightIt->get<std::string> ());
+     } else if (shapeIt != it.end () && !shapeIt->is_null ()) {
+-	sLog.error ("VolumeLight objects are not supported yet");
++	// VolumeLight / shape layers (e.g. shape: "quad" with effects/lightshafts)
++	// render as a solidlayer quad driven by their attached effect passes.
++	try {
++	    return parseImage (it, project, std::move (basedata), "models/util/solidlayer.json");
++	} catch (const std::exception& e) {
++	    sLog.error ("Failed to parse VolumeLight shape object ", basedata.id, ": ", e.what ());
++	}
+     } else {
+ 	if (!it.optional ("solid", false)) {
+ 	    // dump the object for now, might want to change later
+diff --git a/src/WallpaperEngine/Render/Objects/CImage.cpp b/src/WallpaperEngine/Render/Objects/CImage.cpp
+index 1f778ef..9a94e57 100644
+--- a/src/WallpaperEngine/Render/Objects/CImage.cpp
++++ b/src/WallpaperEngine/Render/Objects/CImage.cpp
+@@ -771,7 +771,17 @@ void CImage::setup () {
+ 	const auto first = this->m_passes.begin ();
+ 	const auto last = this->m_passes.rbegin ();
+ 
+-	(*last)->setBlendingMode ((*first)->getBlendingMode ());
++	BlendingMode finalBlend = (*first)->getBlendingMode ();
++	if (this->m_image.model->solidlayer) {
++	    for (const auto& eff : this->m_image.effects) {
++		if (eff && eff->effect && eff->effect->name.find ("light_shafts") != std::string::npos) {
++		    finalBlend = BlendingMode_Additive;
++		    break;
++		}
++	    }
++	}
++
++	(*last)->setBlendingMode (finalBlend);
+ 	(*first)->setBlendingMode (BlendingMode_Normal);
+     }
+ 
+@@ -918,6 +928,9 @@ void CImage::render () {
+ 
+     glColorMask (true, true, true, true);
+ 
++    // Refresh cached color4 (color + alpha) so pointer-bound g_Color4 reflects animations/scripts
++    static_cast<void> (this->getColor4 ());
++
+     // Always update screen transform (handles rotation + parallax dynamically)
+     this->updateScreenSpacePosition ();
+ 
+-- 
+2.56.1
+

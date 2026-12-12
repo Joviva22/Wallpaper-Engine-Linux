@@ -1,0 +1,155 @@
+diff --git a/src/WallpaperEngine/Application/WallpaperApplication.cpp b/src/WallpaperEngine/Application/WallpaperApplication.cpp
+index 1c39adb..98406eb 100644
+--- a/src/WallpaperEngine/Application/WallpaperApplication.cpp
++++ b/src/WallpaperEngine/Application/WallpaperApplication.cpp
+@@ -586,6 +586,10 @@ void WallpaperApplication::takeScreenshot (const std::filesystem::path& filename
+ 	const auto bufferSize = readWidth * readHeight * 3;
+ 	auto* buffer = new uint8_t[bufferSize];
+ 
++	// Clear any stale GL errors from earlier scene passes before reading pixels
++	while (glGetError () != GL_NO_ERROR) {
++	}
++
+ 	// read the FBO data into the pixel buffer
+ 	glPixelStorei (GL_PACK_ALIGNMENT, 1);
+ 	if (GLEW_VERSION_4_5) {
+diff --git a/src/WallpaperEngine/Render/Objects/CImage.cpp b/src/WallpaperEngine/Render/Objects/CImage.cpp
+index be0baca..1f778ef 100644
+--- a/src/WallpaperEngine/Render/Objects/CImage.cpp
++++ b/src/WallpaperEngine/Render/Objects/CImage.cpp
+@@ -957,7 +957,11 @@ const float& CImage::getAlpha () const { return this->m_image.alpha->value->getF
+ 
+ const glm::vec3& CImage::getColor () const { return this->m_image.color->value->getVec3 (); }
+ 
+-const glm::vec4& CImage::getColor4 () const { return this->m_image.color->value->getVec4 (); }
++const glm::vec4& CImage::getColor4 () const {
++    const glm::vec3& color = this->m_image.color->value->getVec3 ();
++    this->m_color4 = glm::vec4 (color.r, color.g, color.b, this->m_image.alpha->value->getFloat ());
++    return this->m_color4;
++}
+ 
+ const glm::vec3& CImage::getCompositeColor () const { return this->m_image.color->value->getVec3 (); }
+ 
+diff --git a/src/WallpaperEngine/Render/Objects/CImage.h b/src/WallpaperEngine/Render/Objects/CImage.h
+index 07eeda2..bfb0684 100644
+--- a/src/WallpaperEngine/Render/Objects/CImage.h
++++ b/src/WallpaperEngine/Render/Objects/CImage.h
+@@ -113,6 +113,7 @@ private:
+ 
+     glm::mat4 m_modelMatrix = {};
+     glm::mat4 m_viewProjectionMatrix = {};
++    mutable glm::vec4 m_color4 { 1.0f };
+ 
+     std::shared_ptr<const CFBO> m_mainFBO = nullptr;
+     std::shared_ptr<const CFBO> m_subFBO = nullptr;
+diff --git a/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp b/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
+index 35b8cab..a3b2030 100644
+--- a/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
++++ b/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
+@@ -1,4 +1,5 @@
+ #include "CPass.h"
++#include "WallpaperEngine/Data/Model/Property.h"
+ #include <algorithm>
+ #include <cmath>
+ #include <optional>
+@@ -623,8 +624,17 @@ void CPass::setupShaders () {
+ 	= this->m_override.shaderOverride.has_value () ? this->m_override.shaderOverride.value () : this->m_pass.shader;
+ 
+     TextureMap passTextures = this->m_pass.textures;
++    const auto& projectPropsForShader = this->m_renderable.getScene ().getScene ().project.properties;
+     for (const auto& [index, texture] : this->m_pass.usertextures) {
+-	passTextures.insert_or_assign (index, texture);
++	std::string resolved = texture;
++	if (const auto propIt = projectPropsForShader.find (texture);
++	    propIt != projectPropsForShader.end () && propIt->second) {
++	    resolved = propIt->second->toString ();
++	    if (resolved.empty ()) {
++		continue;
++	    }
++	}
++	passTextures.insert_or_assign (index, resolved);
+     }
+ 
+     this->m_shader = new Render::Shaders::Shader (
+@@ -757,11 +767,19 @@ void CPass::setupTextureUniforms () {
+ 	}
+     }
+ 
++    const auto& projectProps = this->m_renderable.getScene ().getScene ().project.properties;
+     for (const auto& [index, textureName] : this->m_pass.usertextures) {
++	std::string resolvedName = textureName;
++	if (const auto propIt = projectProps.find (textureName); propIt != projectProps.end () && propIt->second) {
++	    resolvedName = propIt->second->toString ();
++	    if (resolvedName.empty ()) {
++		continue; // Optional user texture not set; keep base pass texture
++	    }
++	}
+ 	try {
+-	    auto texture = textureName.find ("_rt_") == 0 || textureName.find ("_alias_") == 0
+-		? this->resolveFBO (textureName)
+-		: this->getContext ().resolveTexture (textureName);
++	    auto texture = resolvedName.find ("_rt_") == 0 || resolvedName.find ("_alias_") == 0
++		? this->resolveFBO (resolvedName)
++		: this->getContext ().resolveTexture (resolvedName);
+ 
+ 	    const auto it = this->m_textures.find (index);
+ 	    const auto chain = std::make_shared<TextureChainEntry> (TextureChainEntry {
+@@ -771,7 +789,7 @@ void CPass::setupTextureUniforms () {
+ 
+ 	    this->m_textures[index] = chain;
+ 	} catch (std::runtime_error& ex) {
+-	    sLog.error ("Cannot resolve user texture ", textureName, " for pass ", ex.what ());
++	    sLog.error ("Cannot resolve user texture ", resolvedName, " for pass ", ex.what ());
+ 	}
+     }
+ 
+@@ -795,10 +813,17 @@ void CPass::setupTextureUniforms () {
+     }
+ 
+     for (const auto& [index, textureName] : this->m_override.usertextures) {
++	std::string resolvedName = textureName;
++	if (const auto propIt = projectProps.find (textureName); propIt != projectProps.end () && propIt->second) {
++	    resolvedName = propIt->second->toString ();
++	    if (resolvedName.empty ()) {
++		continue; // Optional user texture not set; keep base pass texture
++	    }
++	}
+ 	try {
+-	    auto texture = textureName.find ("_rt_") == 0 || textureName.find ("_alias_") == 0
+-		? this->resolveFBO (textureName)
+-		: this->getContext ().resolveTexture (textureName);
++	    auto texture = resolvedName.find ("_rt_") == 0 || resolvedName.find ("_alias_") == 0
++		? this->resolveFBO (resolvedName)
++		: this->getContext ().resolveTexture (resolvedName);
+ 
+ 	    const auto it = this->m_textures.find (index);
+ 	    const auto chain = std::make_shared<TextureChainEntry> (TextureChainEntry {
+@@ -808,7 +833,7 @@ void CPass::setupTextureUniforms () {
+ 
+ 	    this->m_textures[index] = chain;
+ 	} catch (std::runtime_error& ex) {
+-	    sLog.error ("Cannot resolve user texture ", textureName, " for override ", ex.what ());
++	    sLog.error ("Cannot resolve user texture ", resolvedName, " for override ", ex.what ());
+ 	}
+     }
+ 
+@@ -836,7 +861,7 @@ void CPass::setupTextureUniforms () {
+     this->addUniform ("g_Texture6", 6);
+     this->addUniform ("g_Texture7", 7);
+     this->addUniform ("g_TextureReductionScale", 1.0f);
+-    this->m_texture0Resolution = *texture->getResolution ();
++    this->m_texture0Resolution = texture ? *texture->getResolution () : glm::vec4 (1.0f);
+     this->addUniform ("g_Texture0Resolution", &this->m_texture0Resolution);
+ 
+     for (const auto& [textureIndex, expectedTexture] : this->m_textures) {
+@@ -845,7 +870,9 @@ void CPass::setupTextureUniforms () {
+ 	namestream << "g_Texture" << textureIndex << "Resolution";
+ 
+ 	texture = this->resolveTexture (expectedTexture->texture, textureIndex, texture);
+-	this->addUniform (namestream.str (), texture->getResolution ());
++	if (texture) {
++	    this->addUniform (namestream.str (), texture->getResolution ());
++	}
+     }
+ 
+     this->addUniform ("g_Texture0Resolution", &this->m_texture0Resolution);

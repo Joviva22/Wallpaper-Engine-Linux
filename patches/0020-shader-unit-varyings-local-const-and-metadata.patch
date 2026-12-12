@@ -1,0 +1,205 @@
+From 32f6c2e1b071b754e74476041ef4c727a60cb244 Mon Sep 17 00:00:00 2001
+From: joviva <joviva@localhost>
+Date: Sat, 12 Dec 2026 00:36:23 +0100
+Subject: [PATCH 20/23] ShaderUnit: preserve varying names, strip local HLSL
+ const, tolerate shader metadata quirks
+
+---
+ .../Render/Shaders/ShaderUnit.cpp             | 137 ++++++++++++++++--
+ 1 file changed, 124 insertions(+), 13 deletions(-)
+
+diff --git a/src/WallpaperEngine/Render/Shaders/ShaderUnit.cpp b/src/WallpaperEngine/Render/Shaders/ShaderUnit.cpp
+index 26bf23a..cba4706 100644
+--- a/src/WallpaperEngine/Render/Shaders/ShaderUnit.cpp
++++ b/src/WallpaperEngine/Render/Shaders/ShaderUnit.cpp
+@@ -141,6 +141,99 @@ void ShaderUnit::preprocess () {
+     }
+ }
+ 
++namespace {
++// Extract the first balanced JSON object `{ ... }` from a shader metadata comment,
++// ignoring non-JSON developer comments and any trailing `// ...` annotations.
++std::optional<std::string> extractJsonObject (const std::string& raw) {
++    size_t start = raw.find_first_not_of (" \t\r\n");
++    if (start == std::string::npos || raw[start] != '{') {
++	return std::nullopt;
++    }
++
++    int depth = 0;
++    bool inString = false;
++    bool escaped = false;
++    for (size_t i = start; i < raw.size (); i++) {
++	char c = raw[i];
++	if (inString) {
++	    if (escaped) {
++		escaped = false;
++	    } else if (c == '\\') {
++		escaped = true;
++	    } else if (c == '"') {
++		inString = false;
++	    }
++	    continue;
++	}
++	if (c == '"') {
++	    inString = true;
++	} else if (c == '{') {
++	    depth++;
++	} else if (c == '}') {
++	    depth--;
++	    if (depth == 0) {
++		return raw.substr (start, i - start + 1);
++	    }
++	}
++    }
++    return raw.substr (start);
++}
++
++// HLSL allows `const` on local variables initialized with runtime expressions
++// (uniforms, attributes, function calls); GLSL forbids non-constant initializers
++// on `const`. Strip `const` from local float/vec/mat/bool declarations inside
++// function bodies (braceDepth > 0) while leaving `const int` and global constants intact.
++std::string stripLocalNonConstQualifiers (const std::string& source) {
++    static const std::regex localConstRe (R"(^([ \t]*)const\s+((?:float|bool|vec[234]|mat[234])\b))");
++    std::string out;
++    out.reserve (source.size ());
++    int braceDepth = 0;
++    bool inBlockComment = false;
++    size_t pos = 0;
++
++    while (pos < source.size ()) {
++	size_t lineEnd = source.find ('\n', pos);
++	const bool hasNewline = lineEnd != std::string::npos;
++	std::string line = hasNewline ? source.substr (pos, lineEnd - pos) : source.substr (pos);
++	pos = hasNewline ? lineEnd + 1 : source.size ();
++
++	if (braceDepth > 0 && !inBlockComment) {
++	    line = std::regex_replace (line, localConstRe, "$1$2");
++	}
++
++	// Update braceDepth tracking (skip comments)
++	for (size_t i = 0; i < line.size ();) {
++	    if (inBlockComment) {
++		if (i + 1 < line.size () && line[i] == '*' && line[i + 1] == '/') {
++		    inBlockComment = false;
++		    i += 2;
++		} else {
++		    i++;
++		}
++	    } else if (i + 1 < line.size () && line[i] == '/' && line[i + 1] == '/') {
++		break;
++	    } else if (i + 1 < line.size () && line[i] == '/' && line[i + 1] == '*') {
++		inBlockComment = true;
++		i += 2;
++	    } else {
++		if (line[i] == '{') {
++		    braceDepth++;
++		} else if (line[i] == '}' && braceDepth > 0) {
++		    braceDepth--;
++		}
++		i++;
++	    }
++	}
++
++	out += line;
++	if (hasNewline) {
++	    out.push_back ('\n');
++	}
++    }
++    return out;
++}
++} // namespace
++
+ void ShaderUnit::preprocessVariables () {
+     size_t start = 0, end = 0;
+     while ((end = this->m_preprocessed.find ('\n', start)) != std::string::npos) {
+@@ -169,9 +262,11 @@ void ShaderUnit::preprocessVariables () {
+ 		    // extract type and name
+ 		    std::string type = line.substr (previous_space + 1, last_space - previous_space - 1);
+ 		    std::string name = line.substr (last_space + 1, semicolon - last_space - 1);
+-		    std::string json = line.substr (comment + 2);
++		    auto json = extractJsonObject (line.substr (comment + 2));
+ 
+-		    this->parseParameterConfiguration (type, name, json);
++		    if (json.has_value ()) {
++			this->parseParameterConfiguration (type, name, *json);
++		    }
+ 		}
+ 	    }
+ 	}
+@@ -645,12 +740,16 @@ std::string ShaderUnit::applyLinkedVaryingCompatibility (std::string source) con
+ 		continue;
+ 	    }
+ 
+-	    const std::string hidden = "_wpe_in_" + name;
+-	    source = std::regex_replace (source, fragVec2Decl, "varying vec4 " + hidden + ";\nvec2 " + name + ";");
++	    const std::string local = "_wpe_local_" + name;
++	    const std::regex ident ("\\b" + name + "\\b");
++	    source = std::regex_replace (source, ident, local);
++
++	    const std::regex renamedDecl ("\\bvarying\\s+vec2\\s+" + local + "\\s*;");
++	    source = std::regex_replace (source, renamedDecl, "varying vec4 " + name + ";\nvec2 " + local + ";");
+ 
+ 	    const std::regex mainOpen (R"((\bvoid\s+main\s*\(\s*\)\s*\{))");
+ 	    source = std::regex_replace (
+-		source, mainOpen, "$1\n    " + name + " = " + hidden + ".xy;", std::regex_constants::format_first_only
++		source, mainOpen, "$1\n    " + local + " = " + name + ".xy;", std::regex_constants::format_first_only
+ 	    );
+ 	}
+ 
+@@ -723,12 +822,15 @@ std::string ShaderUnit::applyFragmentTexCoordCompatibility (std::string source)
+     auto declEnd = std::sregex_iterator ();
+     if (std::distance (declBegin, declEnd) == 1 && std::regex_search (source, fragTexCoordMutation)) {
+ 	const std::string vecType = (*declBegin)[1].str ();
++	const std::string local = "_wpe_local_v_TexCoord";
++	source = std::regex_replace (source, std::regex (R"(\bv_TexCoord\b)"), local);
++	const std::regex renamedDecl ("\\bvarying\\s+" + vecType + "\\s+" + local + "\\s*;");
+ 	source = std::regex_replace (
+-	    source, fragTexCoordDecl, "varying " + vecType + " _wpe_in_v_TexCoord;\n" + vecType + " v_TexCoord;"
++	    source, renamedDecl, "varying " + vecType + " v_TexCoord;\n" + vecType + " " + local + ";"
+ 	);
+ 	const std::regex mainOpen (R"((\bvoid\s+main\s*\(\s*\)\s*\{))");
+ 	source = std::regex_replace (
+-	    source, mainOpen, "$1\n    v_TexCoord = _wpe_in_v_TexCoord;", std::regex_constants::format_first_only
++	    source, mainOpen, "$1\n    " + local + " = v_TexCoord;", std::regex_constants::format_first_only
+ 	);
+     }
+ 
+@@ -738,11 +840,19 @@ std::string ShaderUnit::applyFragmentTexCoordCompatibility (std::string source)
+ void ShaderUnit::parseComboConfiguration (const std::string& content, const int defaultValue) {
+     // TODO: SUPPORT REQUIRES SO WE PROPERLY FOLLOW THE REQUIRED CHAIN
+     JSON data;
++    std::string cleaned = extractJsonObject (content).value_or (content);
+     try {
+-	data = JSON::parse (content);
+-    } catch (const std::exception& e) {
+-	sLog.error ("Cannot parse combo metadata in shader ", this->m_file, ": ", e.what ());
+-	return;
++	data = JSON::parse (cleaned);
++    } catch (const std::exception&) {
++	// Some workshop shaders omit an opening quote before a key inside `"options":{Key":0}`
++	try {
++	    static const std::regex missingOpenQuote (R"RE(([\{,])\s*([A-Za-z_][^":,\{\}]*)"\s*:)RE");
++	    std::string repaired = std::regex_replace (cleaned, missingOpenQuote, "$1\"$2\":");
++	    data = JSON::parse (repaired);
++	} catch (const std::exception& e) {
++	    sLog.error ("Cannot parse combo metadata in shader ", this->m_file, ": ", e.what ());
++	    return;
++	}
+     }
+     const auto combo = data.require<std::string> ("combo", "cannot parse combo information");
+     // ignore type as it seems to be used only on the editor
+@@ -1010,8 +1120,9 @@ const std::string& ShaderUnit::compile () {
+     }
+ 
+     // this should be the rest of the shader
+-    this->m_final
+-	+= this->applyFragmentTexCoordCompatibility (this->applyLinkedVaryingCompatibility (this->m_preprocessed));
++    this->m_final += stripLocalNonConstQualifiers (
++	this->applyFragmentTexCoordCompatibility (this->applyLinkedVaryingCompatibility (this->m_preprocessed))
++    );
+ 
+     // the pass itself handles shader compilation, the unit doesn't have enough information for this step
+     return this->m_final;
+-- 
+2.56.1
+

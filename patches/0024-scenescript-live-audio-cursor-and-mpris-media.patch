@@ -1,0 +1,472 @@
+From 554a0db23737044f7c21eb87545ad5bf9396eecf Mon Sep 17 00:00:00 2001
+From: joviva <joviva@localhost>
+Date: Sat, 12 Dec 2026 11:37:55 +0100
+Subject: [PATCH 24/25] SceneScript: live audio buffers, real
+ cursorWorldPosition, thread-safe MPRIS media events, and typed
+ scriptProperties
+
+---
+ .../Scripting/EngineObject.cpp                |  97 ++++++++++++-
+ src/WallpaperEngine/Scripting/EngineObject.h  |  12 ++
+ src/WallpaperEngine/Scripting/InputObject.cpp |  18 ++-
+ .../Scripting/ScriptEngine.cpp                | 129 ++++++++++++++----
+ src/WallpaperEngine/Scripting/ScriptEngine.h  |   3 +
+ 5 files changed, 227 insertions(+), 32 deletions(-)
+
+diff --git a/src/WallpaperEngine/Scripting/EngineObject.cpp b/src/WallpaperEngine/Scripting/EngineObject.cpp
+index 4cadc2d..f65c3dc 100644
+--- a/src/WallpaperEngine/Scripting/EngineObject.cpp
++++ b/src/WallpaperEngine/Scripting/EngineObject.cpp
+@@ -91,6 +91,12 @@ JSValue engine_register_audio_buffers (JSContext* ctx, JSValueConst this_val, in
+ 	resolution = 16;
+     }
+ 
++    JSClassID classId = 0;
++    auto* obj = static_cast<EngineObject*> (JS_GetAnyOpaque (this_val, &classId));
++    if (obj) {
++	return obj->registerAudioBuffer (resolution);
++    }
++
+     JSValue left = JS_NewArray (ctx);
+     JSValue right = JS_NewArray (ctx);
+     JSValue avg = JS_NewArray (ctx);
+@@ -250,6 +256,18 @@ EngineObject::EngineObject (ScriptEngine& engine, Render::Wallpapers::CScene& sc
+ 	this->m_engine.getContext (), this->m_instance, "AUDIO_RESOLUTION_64",
+ 	JS_NewInt32 (this->m_engine.getContext (), 64), JS_PROP_ENUMERABLE
+     );
++    JS_DefinePropertyValueStr (
++	this->m_engine.getContext (), this->m_instance, "MEDIA_PLAYBACK_STOPPED",
++	JS_NewInt32 (this->m_engine.getContext (), 0), JS_PROP_ENUMERABLE
++    );
++    JS_DefinePropertyValueStr (
++	this->m_engine.getContext (), this->m_instance, "MEDIA_PLAYBACK_PLAYING",
++	JS_NewInt32 (this->m_engine.getContext (), 1), JS_PROP_ENUMERABLE
++    );
++    JS_DefinePropertyValueStr (
++	this->m_engine.getContext (), this->m_instance, "MEDIA_PLAYBACK_PAUSED",
++	JS_NewInt32 (this->m_engine.getContext (), 2), JS_PROP_ENUMERABLE
++    );
+     JS_DefinePropertyValueStr (
+ 	this->m_engine.getContext (), this->m_instance, "setInterval",
+ 	JS_NewCFunctionMagic (
+@@ -330,25 +348,84 @@ EngineObject::EngineObject (ScriptEngine& engine, Render::Wallpapers::CScene& sc
+ }
+ 
+ EngineObject::~EngineObject () {
+-    // clear all the timeouts and intervals
++    // clear all the timeouts, intervals, and registered audio buffers
+     for (const auto& [id, timeout] : this->m_timeouts) {
+ 	JS_FreeValue (this->m_engine.getContext (), timeout.callback);
+     }
+     for (const auto& [id, interval] : this->m_intervals) {
+ 	JS_FreeValue (this->m_engine.getContext (), interval.callback);
+     }
++    for (const auto& buf : this->m_audioBuffers) {
++	JS_FreeValue (this->m_engine.getContext (), buf.left);
++	JS_FreeValue (this->m_engine.getContext (), buf.right);
++	JS_FreeValue (this->m_engine.getContext (), buf.average);
++    }
+ 
+     engineInstances.erase (this->m_instanceId);
+     this->m_intervals.clear ();
+     this->m_timeouts.clear ();
++    this->m_audioBuffers.clear ();
+ 
+     JS_FreeValue (this->m_engine.getContext (), this->m_instance);
+ }
+ 
++JSValue EngineObject::registerAudioBuffer (int resolution) {
++    JSContext* ctx = this->m_engine.getContext ();
++    JSValue left = JS_NewArray (ctx);
++    JSValue right = JS_NewArray (ctx);
++    JSValue avg = JS_NewArray (ctx);
++
++    for (int i = 0; i < resolution; i++) {
++	JS_SetPropertyUint32 (ctx, left, i, JS_NewFloat64 (ctx, 0.0));
++	JS_SetPropertyUint32 (ctx, right, i, JS_NewFloat64 (ctx, 0.0));
++	JS_SetPropertyUint32 (ctx, avg, i, JS_NewFloat64 (ctx, 0.0));
++    }
++
++    this->m_audioBuffers.push_back (AudioBufferBinding {
++	.resolution = resolution,
++	.left = JS_DupValue (ctx, left),
++	.right = JS_DupValue (ctx, right),
++	.average = JS_DupValue (ctx, avg),
++    });
++
++    this->updateAudioBuffers ();
++
++    JSValue result = JS_NewObject (ctx);
++    JS_SetPropertyStr (ctx, result, "left", left);
++    JS_SetPropertyStr (ctx, result, "right", right);
++    JS_SetPropertyStr (ctx, result, "average", avg);
++    JS_SetPropertyStr (ctx, result, "resolution", JS_NewInt32 (ctx, resolution));
++    return result;
++}
++
++void EngineObject::updateAudioBuffers () {
++    if (this->m_audioBuffers.empty ()) {
++	return;
++    }
++
++    JSContext* ctx = this->m_engine.getContext ();
++    const auto& recorder = this->m_scene.getAudioContext ().getRecorder ();
++
++    for (const auto& buf : this->m_audioBuffers) {
++	const float* samples = recorder.audio16;
++	if (buf.resolution == 32) {
++	    samples = recorder.audio32;
++	} else if (buf.resolution == 64) {
++	    samples = recorder.audio64;
++	}
++	for (int i = 0; i < buf.resolution; i++) {
++	    const double v = static_cast<double> (samples[i]);
++	    JS_SetPropertyUint32 (ctx, buf.left, i, JS_NewFloat64 (ctx, v));
++	    JS_SetPropertyUint32 (ctx, buf.right, i, JS_NewFloat64 (ctx, v));
++	    JS_SetPropertyUint32 (ctx, buf.average, i, JS_NewFloat64 (ctx, v));
++	}
++    }
++}
++
+ uint32_t EngineObject::reserveNextTimeoutId (JSValue function, uint64_t duration) {
+     const auto id = ++this->m_nextTimeoutId;
+ 
+-    this->m_timeouts[id] = Timeout { .callback = function,
++    this->m_timeouts[id] = Timeout { .callback = JS_DupValue (this->m_engine.getContext (), function),
+ 				     .duration = std::chrono::milliseconds (duration),
+ 				     .next = std::chrono::steady_clock::now () + std::chrono::milliseconds (duration) };
+ 
+@@ -359,7 +436,7 @@ uint32_t EngineObject::reserveNextIntervalId (JSValue function, uint64_t duratio
+     const auto id = ++this->m_nextIntervalId;
+ 
+     this->m_intervals[id]
+-	= Timeout { .callback = function,
++	= Timeout { .callback = JS_DupValue (this->m_engine.getContext (), function),
+ 		    .duration = std::chrono::milliseconds (duration),
+ 		    .next = std::chrono::steady_clock::now () + std::chrono::milliseconds (duration) };
+ 
+@@ -391,6 +468,8 @@ void EngineObject::clearTimeout (uint32_t id) {
+ }
+ 
+ void EngineObject::tick () {
++    this->updateAudioBuffers ();
++
+     const auto now = std::chrono::steady_clock::now ();
+ 
+     // check any interval and run them if needed
+@@ -401,7 +480,11 @@ void EngineObject::tick () {
+ 
+ 	timeout.next = now + timeout.duration;
+ 
+-	JS_Call (this->m_engine.getContext (), timeout.callback, JS_NULL, 0, nullptr);
++	JSValue res = JS_Call (this->m_engine.getContext (), timeout.callback, JS_NULL, 0, nullptr);
++	if (JS_IsException (res)) {
++	    JS_FreeValue (this->m_engine.getContext (), JS_GetException (this->m_engine.getContext ()));
++	}
++	JS_FreeValue (this->m_engine.getContext (), res);
+     }
+ 
+     std::vector<uint32_t> removeTimeouts;
+@@ -412,7 +495,11 @@ void EngineObject::tick () {
+ 	    continue;
+ 	}
+ 
+-	JS_Call (this->m_engine.getContext (), timeout.callback, JS_NULL, 0, nullptr);
++	JSValue res = JS_Call (this->m_engine.getContext (), timeout.callback, JS_NULL, 0, nullptr);
++	if (JS_IsException (res)) {
++	    JS_FreeValue (this->m_engine.getContext (), JS_GetException (this->m_engine.getContext ()));
++	}
++	JS_FreeValue (this->m_engine.getContext (), res);
+ 
+ 	JS_FreeValue (this->m_engine.getContext (), timeout.callback);
+ 
+diff --git a/src/WallpaperEngine/Scripting/EngineObject.h b/src/WallpaperEngine/Scripting/EngineObject.h
+index 521a2ff..e3a97cb 100644
+--- a/src/WallpaperEngine/Scripting/EngineObject.h
++++ b/src/WallpaperEngine/Scripting/EngineObject.h
+@@ -3,6 +3,7 @@
+ 
+ #include <chrono>
+ #include <map>
++#include <vector>
+ 
+ namespace WallpaperEngine::Render::Wallpapers {
+ class CScene;
+@@ -22,6 +23,7 @@ public:
+     uint32_t reserveNextIntervalId (JSValue function, uint64_t duration);
+     void clearTimeout (uint32_t id);
+     void clearInterval (uint32_t id);
++    JSValue registerAudioBuffer (int resolution);
+ 
+     void tick ();
+ 
+@@ -32,10 +34,20 @@ protected:
+ 	std::chrono::steady_clock::time_point next;
+     };
+ 
++    struct AudioBufferBinding {
++	int resolution;
++	JSValue left;
++	JSValue right;
++	JSValue average;
++    };
++
++    void updateAudioBuffers ();
++
+     uint32_t m_nextTimeoutId = 0;
+     uint32_t m_nextIntervalId = 0;
+     std::map<uint32_t, Timeout> m_intervals;
+     std::map<uint32_t, Timeout> m_timeouts;
++    std::vector<AudioBufferBinding> m_audioBuffers;
+     Render::Wallpapers::CScene& m_scene;
+     ScriptEngine& m_engine;
+ 
+diff --git a/src/WallpaperEngine/Scripting/InputObject.cpp b/src/WallpaperEngine/Scripting/InputObject.cpp
+index e6d16cf..497487d 100644
+--- a/src/WallpaperEngine/Scripting/InputObject.cpp
++++ b/src/WallpaperEngine/Scripting/InputObject.cpp
+@@ -7,11 +7,23 @@
+ using namespace WallpaperEngine::Scripting;
+ 
+ JSValue get_cursor_world_position (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+-    JSClassID classId;
++    JSClassID classId = 0;
+     auto* input = static_cast<InputObject*> (JS_GetAnyOpaque (this_val, &classId));
++    if (!input) {
++	return JS_UNDEFINED;
++    }
++
++    const auto& scene = input->getScene ();
++    const glm::vec2* pos = scene.getMousePositionNormalized ();
++    JSValue result = scene.getScriptEngine ().getAdapters ().vec3->instantiate ();
+ 
+-    // TODO: PROPERLY IMPLEMENT THIS
+-    return input->getScene ().getScriptEngine ().getAdapters ().vec3->instantiate ();
++    if (pos != nullptr) {
++	JS_SetPropertyStr (ctx, result, "x", JS_NewFloat64 (ctx, pos->x * static_cast<double> (scene.getWidth ())));
++	JS_SetPropertyStr (ctx, result, "y", JS_NewFloat64 (ctx, pos->y * static_cast<double> (scene.getHeight ())));
++	JS_SetPropertyStr (ctx, result, "z", JS_NewFloat64 (ctx, 0.0));
++    }
++
++    return result;
+ }
+ 
+ JSValue get_cursor_screen_position (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+diff --git a/src/WallpaperEngine/Scripting/ScriptEngine.cpp b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+index 056092a..e93c249 100644
+--- a/src/WallpaperEngine/Scripting/ScriptEngine.cpp
++++ b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+@@ -190,15 +190,21 @@ ScriptEngine::ScriptEngine (Wallpapers::CScene& scene, Media::MediaSource& media
+     m_scene (scene), m_mediaSource (mediaSource) {
+     this->m_unregisterMediaUpdateCallback
+ 	= mediaSource.addMetadataListener ([this] (const Media::MediaSource::MediaInfo& info) {
+-	      this->notifyMediaUpdate (info);
++	      std::lock_guard<std::mutex> lock (this->m_mediaMutex);
++	      this->m_pendingMediaUpdate = info;
+ 	  });
+ 
+     this->m_unregisterAlbumArtUpdateCallback
+ 	= mediaSource.addAlbumArtListener ([this] (const Media::MediaSource::MediaInfo& info) {
+-	      // TODO: SEPARATE THESE INTO THEIR OWN UPDATES SO JS ONLY RECEIVES THE MEANINGFUL UPDATES
+-	      this->notifyMediaUpdate (info);
++	      std::lock_guard<std::mutex> lock (this->m_mediaMutex);
++	      this->m_pendingMediaUpdate = info;
+ 	  });
+ 
++    if (const auto& initialMedia = mediaSource.getMediaInfo (); initialMedia.available) {
++	std::lock_guard<std::mutex> lock (this->m_mediaMutex);
++	this->m_pendingMediaUpdate = initialMedia;
++    }
++
+     this->m_runtime = JS_NewRuntime ();
+ 
+     if (!this->m_runtime) {
+@@ -506,21 +512,26 @@ ScriptLayerHandle ScriptEngine::createLayerScript (
+ 	<< "    get userProperties() { return __userProps; },\n"
+ 	<< "  });\n"
+ 	<< "  function createScriptProperties() {\n"
+-	<< "    var __reg = function(o) {\n"
+-	<< "      if (o && o.name && !(o.name in __props)) {\n"
+-	<< "        if (o.value !== undefined) __props[o.name] = o.value;\n"
+-	<< "        else if (Array.isArray(o.options) && o.options.length > 0) __props[o.name] = o.options[0].value;\n"
++	<< "    var __reg = function(o, kind) {\n"
++	<< "      if (o && o.name) {\n"
++	<< "        var has = (o.name in __props) && __props[o.name] !== undefined && __props[o.name] !== null;\n"
++	<< "        if (!has) {\n"
++	<< "          if (o.value !== undefined) __props[o.name] = o.value;\n"
++	<< "          else if (Array.isArray(o.options) && o.options.length > 0) __props[o.name] = o.options[0].value;\n"
++	<< "        }\n"
++	<< "        if (kind === 'text' && __props[o.name] !== undefined && __props[o.name] !== null) __props[o.name] = String(__props[o.name]);\n"
++	<< "        else if (kind === 'bool' && __props[o.name] !== undefined) __props[o.name] = Boolean(__props[o.name]);\n"
+ 	<< "      }\n"
+ 	<< "      return builder;\n"
+ 	<< "    };\n"
+ 	<< "    var builder = {\n"
+-	<< "      addSlider:    __reg,\n"
+-	<< "      addCheckbox:  __reg,\n"
+-	<< "      addCombo:     __reg,\n"
+-	<< "      addColor:     __reg,\n"
+-	<< "      addText:      __reg,\n"
+-	<< "      addFile:      __reg,\n"
+-	<< "      addDirectory: __reg,\n"
++	<< "      addSlider:    function(o){ return __reg(o, 'num'); },\n"
++	<< "      addCheckbox:  function(o){ return __reg(o, 'bool'); },\n"
++	<< "      addCombo:     function(o){ return __reg(o, 'combo'); },\n"
++	<< "      addColor:     function(o){ return __reg(o, 'color'); },\n"
++	<< "      addText:      function(o){ return __reg(o, 'text'); },\n"
++	<< "      addFile:      function(o){ return __reg(o, 'text'); },\n"
++	<< "      addDirectory: function(o){ return __reg(o, 'text'); },\n"
+ 	<< "      addGroup:     function(){ return builder; },\n"
+ 	<< "      addSeparator: function(){ return builder; },\n"
+ 	<< "      finish:       function(){ return __props; }\n"
+@@ -551,6 +562,11 @@ ScriptLayerHandle ScriptEngine::createLayerScript (
+ 	<< "                  if (typeof r === 'string') thisLayer.text = r;\n"
+ 	<< "                }\n"
+ 	<< "              : null,\n"
++	<< "    _mediaPropertiesChanged: (typeof mediaPropertiesChanged === 'function') ? function(e){ var r = mediaPropertiesChanged(e); if (typeof r === 'string') thisLayer.text = r; } : null,\n"
++	<< "    _mediaPlaybackChanged:   (typeof mediaPlaybackChanged   === 'function') ? function(e){ var r = mediaPlaybackChanged(e);   if (typeof r === 'string') thisLayer.text = r; } : null,\n"
++	<< "    _mediaTimelineChanged:   (typeof mediaTimelineChanged   === 'function') ? function(e){ var r = mediaTimelineChanged(e);   if (typeof r === 'string') thisLayer.text = r; } : null,\n"
++	<< "    _mediaThumbnailChanged:  (typeof mediaThumbnailChanged  === 'function') ? function(e){ var r = mediaThumbnailChanged(e);  if (typeof r === 'string') thisLayer.text = r; } : null,\n"
++	<< "    _mediaStatusChanged:     (typeof mediaStatusChanged     === 'function') ? function(e){ var r = mediaStatusChanged(e);     if (typeof r === 'string') thisLayer.text = r; } : null,\n"
+ 	<< "    _scriptProperties: (typeof scriptProperties !== 'undefined') ? scriptProperties : __props\n"
+ 	<< "  };\n"
+ 	<< "})();\n";
+@@ -770,10 +786,21 @@ void ScriptEngine::queueScript (const std::string& key, DynamicValue& currentVal
+ }
+ 
+ void ScriptEngine::tick () {
+-    // run intervals
++    // run intervals and refresh live audio spectrum buffers
+     this->m_engineObject->tick ();
+ 
+-    // run any pending notifications
++    // dispatch any queued MPRIS media update safely on the main JS thread
++    std::optional<Media::MediaSource::MediaInfo> pendingMedia;
++    {
++	std::lock_guard<std::mutex> lock (this->m_mediaMutex);
++	if (this->m_pendingMediaUpdate.has_value ()) {
++	    pendingMedia = std::move (this->m_pendingMediaUpdate);
++	    this->m_pendingMediaUpdate.reset ();
++	}
++    }
++    if (pendingMedia.has_value ()) {
++	this->notifyMediaUpdate (*pendingMedia);
++    }
+ 
+     // Run deferred init() across all modules before any update() runs
+     for (auto& module : this->m_scriptModules | std::views::values) {
+@@ -871,22 +898,75 @@ void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media
+     JS_SetPropertyStr (ctx, mediaThumbnailEvent, "tertiaryColor", tertiaryColor);
+     JS_SetPropertyStr (ctx, mediaThumbnailEvent, "highContrastColor", highContrastColor);
+ 
++    JSValue mediaStatusEvent = JS_NewObject (ctx);
++    JS_SetPropertyStr (ctx, mediaStatusEvent, "enabled", JS_NewBool (ctx, media.available));
++
+     JSValue propertiesArgs[] = { propertiesEvent };
+     JSValue playbackArgs[] = { playbackEvent };
+     JSValue mediaTimelineArgs[] = { mediaTimelineEvent };
+     JSValue mediaThumbnailArgs[] = { mediaThumbnailEvent };
++    JSValue mediaStatusArgs[] = { mediaStatusEvent };
+ 
+     for (auto& module : this->m_scriptModules | std::views::values) {
++	if (JS_IsUndefined (module.module)) {
++	    continue;
++	}
++	this->m_runningModule = &module;
++	if (module.object != nullptr) {
++	    JSValue layerVal = this->m_adapters.object->instantiate (*module.object);
++	    JS_SetPropertyStr (ctx, this->m_globalThis, "thisLayer", JS_DupValue (ctx, layerVal));
++	    JS_SetPropertyStr (ctx, this->m_globalThis, "thisObject", layerVal);
++	}
+ 	// call all methods
+-	JSValue result1 = this->call (module.module, 1, propertiesArgs, "mediaPropertiesChanged");
+-	JSValue result2 = this->call (module.module, 1, playbackArgs, "mediaPlaybackChanged");
+-	JSValue result3 = this->call (module.module, 1, mediaTimelineArgs, "mediaTimelineChanged");
+-	JSValue result4 = this->call (module.module, 1, mediaThumbnailArgs, "mediaThumbnailChanged");
++	JSValue results[5] = {
++	    this->call (module.module, 1, mediaStatusArgs, "mediaStatusChanged"),
++	    this->call (module.module, 1, propertiesArgs, "mediaPropertiesChanged"),
++	    this->call (module.module, 1, playbackArgs, "mediaPlaybackChanged"),
++	    this->call (module.module, 1, mediaTimelineArgs, "mediaTimelineChanged"),
++	    this->call (module.module, 1, mediaThumbnailArgs, "mediaThumbnailChanged"),
++	};
++
++	for (JSValue res : results) {
++	    if (JS_IsException (res)) {
++		JS_FreeValue (ctx, JS_GetException (ctx));
++	    }
++	    JS_FreeValue (ctx, res);
++	}
++    }
+ 
+-	JS_FreeValue (ctx, result1);
+-	JS_FreeValue (ctx, result2);
+-	JS_FreeValue (ctx, result3);
+-	JS_FreeValue (ctx, result4);
++    // Also deliver media events to CText layer scripts (title, artist, album, duration layers)
++    if (this->m_layerRegistryReady) {
++	JSValue layers = JS_GetPropertyStr (ctx, this->m_globalThis, "__textLayers");
++	if (JS_IsObject (layers)) {
++	    for (const auto& [handle, _] : this->m_layerInitialized) {
++		JSValue layerObj = JS_GetPropertyUint32 (ctx, layers, static_cast<uint32_t> (handle));
++		if (JS_IsObject (layerObj)) {
++		    const struct {
++			const char* hook;
++			JSValue* argv;
++		    } hooks[5] = {
++			{ "_mediaStatusChanged", mediaStatusArgs },
++			{ "_mediaPropertiesChanged", propertiesArgs },
++			{ "_mediaPlaybackChanged", playbackArgs },
++			{ "_mediaTimelineChanged", mediaTimelineArgs },
++			{ "_mediaThumbnailChanged", mediaThumbnailArgs },
++		    };
++		    for (const auto& h : hooks) {
++			JSValue fn = JS_GetPropertyStr (ctx, layerObj, h.hook);
++			if (JS_IsFunction (ctx, fn)) {
++			    JSValue r = JS_Call (ctx, fn, layerObj, 1, h.argv);
++			    if (JS_IsException (r)) {
++				JS_FreeValue (ctx, JS_GetException (ctx));
++			    }
++			    JS_FreeValue (ctx, r);
++			}
++			JS_FreeValue (ctx, fn);
++		    }
++		}
++		JS_FreeValue (ctx, layerObj);
++	    }
++	}
++	JS_FreeValue (ctx, layers);
+     }
+ 
+     // free all created objects as we don't keep a ref to them anymore
+@@ -894,4 +974,5 @@ void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media
+     JS_FreeValue (ctx, playbackEvent);
+     JS_FreeValue (ctx, mediaTimelineEvent);
+     JS_FreeValue (ctx, mediaThumbnailEvent);
++    JS_FreeValue (ctx, mediaStatusEvent);
+ }
+\ No newline at end of file
+diff --git a/src/WallpaperEngine/Scripting/ScriptEngine.h b/src/WallpaperEngine/Scripting/ScriptEngine.h
+index 0c77831..1258c7b 100644
+--- a/src/WallpaperEngine/Scripting/ScriptEngine.h
++++ b/src/WallpaperEngine/Scripting/ScriptEngine.h
+@@ -11,6 +11,7 @@
+ #include <future>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <string>
+ #include <unordered_map>
+@@ -173,6 +174,8 @@ private:
+     Media::MediaSource& m_mediaSource;
+     std::function<void ()> m_unregisterMediaUpdateCallback;
+     std::function<void ()> m_unregisterAlbumArtUpdateCallback;
++    std::mutex m_mediaMutex;
++    std::optional<Media::MediaSource::MediaInfo> m_pendingMediaUpdate;
+ 
+     JSObjectAdapters m_adapters;
+ };
+-- 
+2.56.1
+

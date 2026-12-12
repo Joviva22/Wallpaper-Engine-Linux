@@ -1,0 +1,265 @@
+diff --git a/src/WallpaperEngine/Data/Assets/Texture.h b/src/WallpaperEngine/Data/Assets/Texture.h
+index 1e81275..373ce03 100644
+--- a/src/WallpaperEngine/Data/Assets/Texture.h
++++ b/src/WallpaperEngine/Data/Assets/Texture.h
+@@ -133,6 +133,11 @@ struct Frame {
+     float height2 = 0.0f;
+ };
+ 
++struct TextureCondition {
++    uint32_t id = 0;
++    std::string json {};
++};
++
+ struct Texture {
+     /** The version of the texture container */
+     ContainerVersion containerVersion = ContainerVersion_UNKNOWN;
+@@ -158,6 +163,8 @@ struct Texture {
+     FIF freeImageFormat = FIF_UNKNOWN;
+     /** Indicates if we have an MP4 video */
+     bool isVideoMp4 = false;
++    /** Conditional texture variants (TEXB0004) */
++    std::vector<TextureCondition> conditions {};
+     /** The amount of images in the texture file */
+     uint32_t imageCount = 0;
+     /** List of mipmaps */
+diff --git a/src/WallpaperEngine/Data/Parsers/TextureParser.cpp b/src/WallpaperEngine/Data/Parsers/TextureParser.cpp
+index 07065f2..a71da0a 100644
+--- a/src/WallpaperEngine/Data/Parsers/TextureParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/TextureParser.cpp
+@@ -6,23 +6,71 @@
+ 
+ #include "TextureParser.h"
+ #include "WallpaperEngine/Data/Assets/Texture.h"
++#include "WallpaperEngine/Data/Model/Property.h"
+ #include "WallpaperEngine/Logging/Log.h"
+ 
+ using namespace WallpaperEngine::Data::Assets;
++using namespace WallpaperEngine::Data::Model;
+ using namespace WallpaperEngine::Data::Parsers;
+ 
+-TextureUniquePtr TextureParser::parse (const BinaryReader& file) {
++namespace {
++uint32_t resolveActiveConditionId (const std::vector<TextureCondition>& conditions, const Properties* properties) {
++    if (conditions.empty () || properties == nullptr) {
++	return 0;
++    }
++
++    for (const auto& cond : conditions) {
++	if (cond.json.empty ()) {
++	    continue;
++	}
++	try {
++	    const auto parsed = nlohmann::json::parse (cond.json);
++	    const auto it = parsed.find ("condition");
++	    if (it == parsed.end ()) {
++		continue;
++	    }
++	    if (it->is_string ()) {
++		const auto propIt = properties->find (it->get<std::string> ());
++		if (propIt != properties->end () && propIt->second && propIt->second->getBool ()) {
++		    return cond.id;
++		}
++	    } else if (it->is_object ()) {
++		const auto nameIt = it->find ("name");
++		const auto valIt = it->find ("condition");
++		if (nameIt != it->end () && nameIt->is_string () && valIt != it->end ()) {
++		    const auto propIt = properties->find (nameIt->get<std::string> ());
++		    if (propIt != properties->end () && propIt->second) {
++			const std::string expected
++			    = valIt->is_string () ? valIt->get<std::string> () : valIt->dump ();
++			if (propIt->second->toString () == expected) {
++			    return cond.id;
++			}
++		    }
++		}
++	    }
++	} catch (const std::exception&) {
++	    // Ignore malformed condition metadata and fall back to base mipmap
++	}
++    }
++
++    return 0;
++}
++} // namespace
++
++TextureUniquePtr TextureParser::parse (const BinaryReader& file, const Properties* properties) {
+     auto result = std::make_unique<Texture> ();
+ 
+     parseTextureHeader (*result, file);
+     parseContainer (*result, file);
+ 
++    const uint32_t activeConditionId = resolveActiveConditionId (result->conditions, properties);
++
+     for (uint32_t image = 0; image < result->imageCount; image++) {
+ 	const uint32_t mipmapCount = file.nextUInt32 ();
+ 	MipmapList mipmaps;
+ 
+ 	for (uint32_t mipmap = 0; mipmap < mipmapCount; mipmap++) {
+-	    mipmaps.emplace_back (parseMipmap (file, *result));
++	    mipmaps.emplace_back (parseMipmap (file, *result, activeConditionId));
+ 	}
+ 
+ 	result->images.emplace (image, mipmaps);
+@@ -37,11 +85,11 @@ TextureUniquePtr TextureParser::parse (const BinaryReader& file) {
+     return result;
+ }
+ 
+-MipmapSharedPtr TextureParser::parseMipmap (const BinaryReader& file, const Texture& header) {
++MipmapSharedPtr TextureParser::parseMipmap (const BinaryReader& file, const Texture& header, uint32_t activeConditionId) {
+     auto result = std::make_shared<Mipmap> ();
+ 
+-    // TEXB0004 has some extra data in the header that has to be handled
+-    if (header.containerVersion == ContainerVersion_TEXB0004) {
++    // Legacy TEXB0004 video files without top-level condition headers store extra data per mipmap
++    if (header.containerVersion == ContainerVersion_TEXB0004 && header.conditions.empty ()) {
+ 	// some integers that we can ignore as they only seem to affect
+ 	// the editor
+ 	std::ignore = file.nextUInt32 ();
+@@ -89,6 +137,48 @@ MipmapSharedPtr TextureParser::parseMipmap (const BinaryReader& file, const Text
+ 	file.next (result->uncompressedData.get (), result->uncompressedSize);
+     }
+ 
++    // TEXB0004 conditional textures append override blobs after each base mipmap
++    if (header.containerVersion == ContainerVersion_TEXB0004 && !header.conditions.empty ()) {
++	std::ignore = file.nextUInt32 (); // override flag (1)
++	const uint32_t overrideCount = file.nextUInt32 ();
++
++	for (uint32_t o = 0; o < overrideCount; o++) {
++	    std::ignore = file.nextUInt32 (); // entry version/flag (1)
++	    const uint32_t condId = file.nextUInt32 ();
++	    const uint32_t ox = file.nextUInt32 ();
++	    const uint32_t oy = file.nextUInt32 ();
++	    const uint32_t ow = file.nextUInt32 ();
++	    const uint32_t oh = file.nextUInt32 ();
++	    std::ignore = file.nextUInt32 (); // format / FIF
++	    const uint32_t osz = file.nextUInt32 ();
++
++	    if (condId == activeConditionId && activeConditionId != 0
++		&& ox == 0 && oy == 0 && ow == result->width && oh == result->height && osz > 0) {
++		if (result->compression == 1 && header.freeImageFormat == FIF_UNKNOWN) {
++		    auto compBuf = std::unique_ptr<char[]> (new char[osz]);
++		    file.next (compBuf.get (), osz);
++		    auto decompBuf = std::unique_ptr<char[]> (new char[result->uncompressedSize]);
++		    int bytes = LZ4_decompress_safe (
++			compBuf.get (), decompBuf.get (), static_cast<int> (osz), result->uncompressedSize
++		    );
++		    if (bytes >= 0) {
++			result->uncompressedData = std::move (decompBuf);
++			result->compressedSize = static_cast<int> (osz);
++		    }
++		} else {
++		    auto rawBuf = std::unique_ptr<char[]> (new char[osz]);
++		    file.next (rawBuf.get (), osz);
++		    result->uncompressedData = std::move (rawBuf);
++		    result->compressedSize = static_cast<int> (osz);
++		    result->uncompressedSize = static_cast<int> (osz);
++		}
++	    } else if (osz > 0) {
++		auto skip = std::unique_ptr<char[]> (new char[osz]);
++		file.next (skip.get (), osz);
++	    }
++	}
++    }
++
+     return result;
+ }
+ 
+@@ -213,14 +303,27 @@ void TextureParser::parseContainer (Texture& header, const BinaryReader& file) {
+     if (strncmp (magic, "TEXB0004", 9) == 0) {
+ 	header.containerVersion = ContainerVersion_TEXB0004;
+ 	header.freeImageFormat = parseFIF (file.nextUInt32 ());
+-	header.isVideoMp4 = file.nextUInt32 () == 1;
+-
+-	if (header.freeImageFormat == FIF_UNKNOWN && header.isVideoMp4) {
+-	    header.freeImageFormat = FIF_MP4;
+-	}
++	const uint32_t extra = file.nextUInt32 ();
+ 
+-	// default to TEXB0003 format here
+-	if (header.freeImageFormat != FIF_MP4) {
++	if ((header.flags & TextureFlags_Video) != 0) {
++	    header.isVideoMp4 = true;
++	    if (header.freeImageFormat == FIF_UNKNOWN) {
++		header.freeImageFormat = FIF_MP4;
++	    }
++	    if (extra == 0) {
++		header.containerVersion = ContainerVersion_TEXB0003;
++	    }
++	} else if (extra > 0) {
++	    header.isVideoMp4 = false;
++	    for (uint32_t c = 0; c < extra; c++) {
++		std::ignore = file.nextUInt32 ();
++		const uint32_t condId = file.nextUInt32 ();
++		std::ignore = file.nextUInt32 ();
++		std::string condJson = file.nextNullTerminatedString ();
++		header.conditions.push_back (TextureCondition { .id = condId, .json = std::move (condJson) });
++	    }
++	} else {
++	    header.isVideoMp4 = false;
+ 	    header.containerVersion = ContainerVersion_TEXB0003;
+ 	}
+     } else if (strncmp (magic, "TEXB0003", 9) == 0) {
+@@ -303,11 +406,9 @@ void TextureParser::parseAnimations (Texture& header, const BinaryReader& file)
+ }
+ 
+ uint32_t TextureParser::parseTextureFlags (uint32_t value) {
+-    if (value < TextureFlags_All) {
+-	return value;
+-    }
+-
+-    sLog.exception ("unknown texture flags: ", value);
++    // Newer Wallpaper Engine versions set higher flag bits (e.g. 0x400000, 0x700000, 0xF00000).
++    // Preserve all bits so known flag checks keep working without rejecting valid textures.
++    return value;
+ }
+ 
+ FIF TextureParser::parseFIF (uint32_t value) {
+@@ -359,10 +460,11 @@ FIF TextureParser::parseFIF (uint32_t value) {
+ 
+ TextureUniquePtr TextureParser::parse (
+     const BinaryReader& file, const std::string& filename,
+-    std::function<std::string (const std::string&)> metadataLoader
++    std::function<std::string (const std::string&)> metadataLoader,
++    const Properties* properties
+ ) {
+     // Parse the binary .tex file first
+-    auto result = parse (file);
++    auto result = parse (file, properties);
+ 
+     // Try to load optional .tex-json metadata for spritesheet data
+     if (metadataLoader) {
+diff --git a/src/WallpaperEngine/Data/Parsers/TextureParser.h b/src/WallpaperEngine/Data/Parsers/TextureParser.h
+index 85fa078..45310d7 100644
+--- a/src/WallpaperEngine/Data/Parsers/TextureParser.h
++++ b/src/WallpaperEngine/Data/Parsers/TextureParser.h
+@@ -17,12 +17,13 @@ using namespace WallpaperEngine::Data::Model;
+ 
+ class TextureParser {
+ public:
+-    static TextureUniquePtr parse (const BinaryReader& file);
++    static TextureUniquePtr parse (const BinaryReader& file, const Properties* properties = nullptr);
+     static TextureUniquePtr parse (
+ 	const BinaryReader& file, const std::string& filename,
+-	std::function<std::string (const std::string&)> metadataLoader
++	std::function<std::string (const std::string&)> metadataLoader,
++	const Properties* properties = nullptr
+     );
+-    static MipmapSharedPtr parseMipmap (const BinaryReader& file, const Texture& header);
++    static MipmapSharedPtr parseMipmap (const BinaryReader& file, const Texture& header, uint32_t activeConditionId = 0);
+     static FrameSharedPtr parseFrame (const BinaryReader& file);
+     static FrameSharedPtr parseFrameV1 (const BinaryReader& file);
+     static TextureMap parseTextureMap (const JSON& it);
+diff --git a/src/WallpaperEngine/Render/TextureCache.cpp b/src/WallpaperEngine/Render/TextureCache.cpp
+index 862c5f0..1660f38 100644
+--- a/src/WallpaperEngine/Render/TextureCache.cpp
++++ b/src/WallpaperEngine/Render/TextureCache.cpp
+@@ -74,7 +74,7 @@ std::shared_ptr<const TextureProvider> TextureCache::resolve (const std::string&
+ 		return project->assetLocator->readString (fullPath);
+ 	    };
+ 
+-	    auto parsedTexture = TextureParser::parse (stream, filename, metadataLoader);
++	    auto parsedTexture = TextureParser::parse (stream, filename, metadataLoader, &project->properties);
+ 	    auto texture = std::make_shared<CTexture> (this->getContext (), std::move (parsedTexture));
+ 
+ #if !NDEBUG

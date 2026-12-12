@@ -1,0 +1,89 @@
+diff --git a/src/WallpaperEngine/Scripting/ScriptEngine.cpp b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+index 5355b64..60548ef 100644
+--- a/src/WallpaperEngine/Scripting/ScriptEngine.cpp
++++ b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+@@ -28,6 +28,7 @@
+ #include <optional>
+ #include <poll.h>
+ #include <ranges>
++#include <regex>
+ #include <signal.h>
+ #include <spawn.h>
+ #include <sstream>
+@@ -250,7 +251,12 @@ ScriptEngine::ScriptEngine (Wallpapers::CScene& scene, Media::MediaSource& media
+ }
+ 
+ ScriptEngine::~ScriptEngine () {
+-    this->m_unregisterMediaUpdateCallback ();
++    if (this->m_unregisterMediaUpdateCallback) {
++	this->m_unregisterMediaUpdateCallback ();
++    }
++    if (this->m_unregisterAlbumArtUpdateCallback) {
++	this->m_unregisterAlbumArtUpdateCallback ();
++    }
+ 
+     for (const auto& module : this->m_scriptModules | std::views::values) {
+ 	JS_FreeValue (this->m_context, module.module);
+@@ -368,9 +374,28 @@ ScriptLayerHandle ScriptEngine::createLayerScript (
+     while ((pos = body.find ("\"use strict\";")) != std::string::npos) {
+ 	body.erase (pos, 13);
+     }
++    while ((pos = body.find ("export default ")) != std::string::npos) {
++	body.erase (pos, 15);
++    }
+     while ((pos = body.find ("export ")) != std::string::npos) {
+ 	body.erase (pos, 7);
+     }
++    // Rewrite ES6 module imports (e.g. `import * as WEMath from 'WEMath';`) for global-mode IIFE evaluation.
++    body = std::regex_replace (
++	body,
++	std::regex (R"(\bimport\s+\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+['"]([^'"]+)['"]\s*;?)"),
++	"var $1 = (__weModules['$2'] || {});"
++    );
++    body = std::regex_replace (
++	body,
++	std::regex (R"(\bimport\s+(\{[^}]*\})\s+from\s+['"]([^'"]+)['"]\s*;?)"),
++	"var $1 = (__weModules['$2'] || {});"
++    );
++    body = std::regex_replace (
++	body,
++	std::regex (R"(\bimport\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+['"]([^'"]+)['"]\s*;?)"),
++	"var $1 = (__weModules['$2'] || {});"
++    );
+ 
+     // The IIFE gives every layer its own closure for top-level vars and
+     // functions, so two layers that both define `function update()` or a
+@@ -382,6 +407,33 @@ ScriptLayerHandle ScriptEngine::createLayerScript (
+     wrapper
+ 	<< "(function() {\n"
+ 	<< "  var __id = " << id << ";\n"
++	<< "  var __weModules = {\n"
++	<< "    WEMath: {\n"
++	<< "      deg2rad: Math.PI / 180,\n"
++	<< "      rad2deg: 180 / Math.PI,\n"
++	<< "      mix: function(a, b, t) { return a + (b - a) * t; },\n"
++	<< "      clamp: function(v, lo, hi) { return Math.min(Math.max(v, lo), hi); },\n"
++	<< "      smoothStep: function(e0, e1, x) { var t = Math.min(Math.max((x - e0) / (e1 - e0), 0), 1); return t * t * (3 - 2 * t); }\n"
++	<< "    },\n"
++	<< "    WEVector: {\n"
++	<< "      angleVector2: function(a) { return new Vec2(Math.cos(a), Math.sin(a)); },\n"
++	<< "      vectorAngle2: function(v) { return Math.atan2(v.y, v.x); }\n"
++	<< "    },\n"
++	<< "    WEColor: {\n"
++	<< "      rgb2hsv: function(c) {\n"
++	<< "        var r = c.x || 0, g = c.y || 0, b = c.z || 0, max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;\n"
++	<< "        var h = 0, s = max === 0 ? 0 : d / max, v = max;\n"
++	<< "        if (d !== 0) { h = (max === r ? (g - b) / d + (g < b ? 6 : 0) : max === g ? (b - r) / d + 2 : (r - g) / d + 4) / 6; }\n"
++	<< "        return new Vec3(h, s, v);\n"
++	<< "      },\n"
++	<< "      hsv2rgb: function(c) {\n"
++	<< "        var h = c.x || 0, s = c.y || 0, v = c.z || 0, i = Math.floor(h * 6), f = h * 6 - i;\n"
++	<< "        var p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);\n"
++	<< "        var m = [[v,t,p],[q,v,p],[p,v,t],[p,q,v],[t,p,v],[v,p,q]][((i % 6) + 6) % 6];\n"
++	<< "        return new Vec3(m[0], m[1], m[2]);\n"
++	<< "      }\n"
++	<< "    }\n"
++	<< "  };\n"
+ 	<< "  var __props = Object.assign({}, globalThis.__layerSeedProps || {});\n"
+ 	<< "  var thisLayer = { text: String(globalThis.__layerSeedText || '') };\n"
+ 	// thisScene and engine wrap the REAL global objects (so every native method and getter keeps

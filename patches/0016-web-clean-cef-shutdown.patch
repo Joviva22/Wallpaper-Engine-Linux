@@ -1,0 +1,93 @@
+diff --git a/src/WallpaperEngine/Application/WallpaperApplication.h b/src/WallpaperEngine/Application/WallpaperApplication.h
+index 1d1302a..32b853b 100644
+--- a/src/WallpaperEngine/Application/WallpaperApplication.h
++++ b/src/WallpaperEngine/Application/WallpaperApplication.h
+@@ -171,10 +171,11 @@ private:
+     std::unique_ptr<WallpaperEngine::Audio::AudioContext> m_audioContext = nullptr;
+     std::unique_ptr<WallpaperEngine::Audio::Drivers::SDLAudioDriver> m_audioDriver = nullptr;
+     std::unique_ptr<WallpaperEngine::Audio::Drivers::Recorders::PlaybackRecorder> m_audioRecorder = nullptr;
++    // Destroyed AFTER m_renderContext so all CWeb browsers close before CefShutdown().
++    std::unique_ptr<WallpaperEngine::WebBrowser::WebBrowserContext> m_browserContext = nullptr;
+     std::unique_ptr<WallpaperEngine::Render::RenderContext> m_renderContext = nullptr;
+     std::unique_ptr<WallpaperEngine::Render::Drivers::VideoDriver> m_videoDriver = nullptr;
+     std::unique_ptr<WallpaperEngine::Render::Drivers::Detectors::FullScreenDetector> m_fullScreenDetector = nullptr;
+-    std::unique_ptr<WallpaperEngine::WebBrowser::WebBrowserContext> m_browserContext = nullptr;
+     std::unique_ptr<WallpaperEngine::Media::MediaSource> m_mediaSource = nullptr;
+     std::mt19937 m_playlistRng { std::random_device {}() };
+     bool m_isPaused = false;
+diff --git a/src/WallpaperEngine/Render/Wallpapers/CWeb.cpp b/src/WallpaperEngine/Render/Wallpapers/CWeb.cpp
+index d237caf..30c9b73 100644
+--- a/src/WallpaperEngine/Render/Wallpapers/CWeb.cpp
++++ b/src/WallpaperEngine/Render/Wallpapers/CWeb.cpp
+@@ -346,8 +346,16 @@ void CWeb::updateMouse (const glm::ivec4& viewport) {
+ }
+ 
+ CWeb::~CWeb () {
+-    CefDoMessageLoopWork ();
+-    this->m_browser->GetHost ()->CloseBrowser (true);
+-
+-    delete this->m_renderHandler;
++    if (this->m_renderHandler) {
++	this->m_renderHandler->detach ();
++    }
++    if (this->m_browser) {
++	this->m_browser->GetHost ()->CloseBrowser (true);
++	this->m_browser = nullptr;
++    }
++    this->m_client = nullptr;
++    this->m_renderHandler = nullptr;
++    for (int i = 0; i < 5; i++) {
++	CefDoMessageLoopWork ();
++    }
+ }
+diff --git a/src/WallpaperEngine/Render/Wallpapers/CWeb.h b/src/WallpaperEngine/Render/Wallpapers/CWeb.h
+index c7f2c10..261d2ac 100644
+--- a/src/WallpaperEngine/Render/Wallpapers/CWeb.h
++++ b/src/WallpaperEngine/Render/Wallpapers/CWeb.h
+@@ -51,7 +51,7 @@ private:
+     WallpaperEngine::WebBrowser::WebBrowserContext& m_browserContext;
+     CefRefPtr<CefBrowser> m_browser = nullptr;
+     CefRefPtr<WallpaperEngine::WebBrowser::CEF::BrowserClient> m_client = nullptr;
+-    WallpaperEngine::WebBrowser::CEF::RenderHandler* m_renderHandler = nullptr;
++    CefRefPtr<WallpaperEngine::WebBrowser::CEF::RenderHandler> m_renderHandler = nullptr;
+ 
+     int m_width = 16;
+     int m_height = 17;
+diff --git a/src/WallpaperEngine/WebBrowser/CEF/RenderHandler.cpp b/src/WallpaperEngine/WebBrowser/CEF/RenderHandler.cpp
+index 72e9784..46b7c5b 100644
+--- a/src/WallpaperEngine/WebBrowser/CEF/RenderHandler.cpp
++++ b/src/WallpaperEngine/WebBrowser/CEF/RenderHandler.cpp
+@@ -6,6 +6,10 @@ RenderHandler::RenderHandler (WallpaperEngine::Render::Wallpapers::CWeb* webdata
+ 
+ // Required by CEF
+ void RenderHandler::GetViewRect (CefRefPtr<CefBrowser> browser, CefRect& rect) {
++    if (!this->m_webdata) {
++	rect = CefRect (0, 0, 16, 16);
++	return;
++    }
+     rect = CefRect (0, 0, this->m_webdata->getWidth (), this->m_webdata->getHeight ());
+ }
+ 
+@@ -14,6 +18,9 @@ void RenderHandler::OnPaint (
+     CefRefPtr<CefBrowser> browser, PaintElementType type, const RectList& dirtyRects, const void* buffer,
+     const int width, const int height
+ ) {
++    if (!this->m_webdata) {
++	return;
++    }
+     glActiveTexture (GL_TEXTURE0);
+     glBindTexture (GL_TEXTURE_2D, this->texture ());
+     glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, buffer);
+diff --git a/src/WallpaperEngine/WebBrowser/CEF/RenderHandler.h b/src/WallpaperEngine/WebBrowser/CEF/RenderHandler.h
+index a9315ba..b87d7ae 100644
+--- a/src/WallpaperEngine/WebBrowser/CEF/RenderHandler.h
++++ b/src/WallpaperEngine/WebBrowser/CEF/RenderHandler.h
+@@ -18,6 +18,8 @@ public:
+     //! \brief
+     ~RenderHandler () override = default;
+ 
++    void detach () { this->m_webdata = nullptr; }
++
+     //! \brief CefRenderHandler interface
+     void GetViewRect (CefRefPtr<CefBrowser> browser, CefRect& rect) override;
+ 

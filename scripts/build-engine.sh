@@ -16,6 +16,21 @@
 #   0010  Nikke Stage conserva su almacenamiento (ajustes y personajes descargados) entre ejecuciones
 #   0011  rueda del raton para wallpapers web (Wayland); el teclado no llega a un fondo de escritorio
 #   0012  textos de escena hijos de otra capa: posicion y escala relativas al padre
+#   0013  texturas TEXB0004 condicionales (p. ej. Sadako, GTA V) y flags modernos de textura
+#   0014  preprocesador de shaders: #include condicionales, varying vec4->vec2, #if HLSL y std::stof
+#   0015  parsers tolerantes: particle/text null, padding vectorial, proyeccion auto, combo/slider y comas finales JSON
+#   0016  cierre limpio de CEF al detener wallpapers web (evita pure virtual method called)
+#   0017  SceneScript: soporte para import * as WEMath/WEVector/WEColor y limpieza de callback
+#   0018  alpha en CImage::getColor4, usertextures vacias, guarda de textura nula y limpieza de glGetError en capturas
+#   0019  colores RGB enteros 0..1 en ColorBuilder, vectores con comas en VectorBuilder y limite de --screenshot-delay
+#   0020  ShaderUnit: conservar nombres de varying, quitar const local HLSL y tolerar metadatos JSON con comentarios/comillas
+#   0021  animaciones por keyframes (Bezier cubica, loop/single/mirror) y uniforms en vivo por puntero
+#   0022  cierre limpio de QuickJS (evita SIGSEGV/SIGABRT en SIGTERM) y ampliacion de API SceneScript
+#   0023  soporte basico de capas VolumeLight (shape: quad) con efecto lightshafts y mezcla aditiva
+#   0024  SceneScript: audio reactivo real (registerAudioBuffers), cursorWorldPosition real y eventos MPRIS en textos/modulos
+#   0025  rotacion en CText (angles/padre) y carga de mallas puppet MDLV0016
+#   0026  animacion esqueletica Puppet Warp (MDLV0013-0023, MDLS/MDLA, skinning CPU y capas aditivas)
+#   0027  colores dominantes reales de caratula MPRIS, Vec.toJSON() y orden de escena en scripts
 #
 # Requisitos (Arch): git cmake sdl2 glm wayland-protocols xorg-xrandr lz4 ffmpeg mpv glfw
 # glew freeglut libpulse libcups at-spi2-core nss libxcomposite libxdamage nspr.

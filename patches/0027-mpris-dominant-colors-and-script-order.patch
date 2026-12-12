@@ -1,0 +1,314 @@
+From 7833ea9d15f875691842660e0cc46bdf5a6da895 Mon Sep 17 00:00:00 2001
+From: joviva <joviva@localhost>
+Date: Sat, 12 Dec 2026 12:01:19 +0100
+Subject: [PATCH] feat: MPRIS album dominant colors, Vec.toJSON, and
+ scene-ordered script modules
+
+---
+ .../Scripting/Adapters/VectorAdapter.cpp      |  27 +++
+ .../Scripting/ScriptEngine.cpp                | 176 +++++++++++++++++-
+ src/WallpaperEngine/Scripting/ScriptEngine.h  |   7 +
+ 3 files changed, 200 insertions(+), 10 deletions(-)
+
+diff --git a/src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp b/src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp
+index 24e1c26..0e8e202 100644
+--- a/src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp
++++ b/src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp
+@@ -889,6 +889,29 @@ template JSValue vector_toString<2> (JSContext* ctx, JSValueConst this_val, int
+ template JSValue vector_toString<3> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+ template JSValue vector_toString<4> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+ 
++template <int components> JSValue vector_toJSON (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
++    JSClassID classId = 0;
++    const auto* container = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (this_val, &classId));
++
++    VEC_MAGIC_CHECK_EXCEPTION (container, components);
++
++    JSValue obj = JS_NewObject (ctx);
++    const auto vec = vector_get<components> (container->value);
++    JS_SetPropertyStr (ctx, obj, "x", JS_NewFloat64 (ctx, vec.x));
++    JS_SetPropertyStr (ctx, obj, "y", JS_NewFloat64 (ctx, vec.y));
++    if constexpr (components >= 3) {
++	JS_SetPropertyStr (ctx, obj, "z", JS_NewFloat64 (ctx, vec.z));
++    }
++    if constexpr (components >= 4) {
++	JS_SetPropertyStr (ctx, obj, "w", JS_NewFloat64 (ctx, vec.w));
++    }
++    return obj;
++}
++
++template JSValue vector_toJSON<2> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
++template JSValue vector_toJSON<3> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
++template JSValue vector_toJSON<4> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
++
+ template <int components>
+ VectorAdapter<components>::VectorAdapter (ScriptEngine& engine) :
+     ObjectAdapter (engine), m_instanceId (++VectorAdapterInstanceId), m_name ("Vec" + std::to_string (components)),
+@@ -1006,6 +1029,10 @@ VectorAdapter<components>::VectorAdapter (ScriptEngine& engine) :
+ 	this->m_engine.getContext (), m_prototype, "toString",
+ 	JS_NewCFunction (this->m_engine.getContext (), vector_toString<components>, "toString", 0), JS_PROP_ENUMERABLE
+     );
++    JS_DefinePropertyValueStr (
++	this->m_engine.getContext (), m_prototype, "toJSON",
++	JS_NewCFunction (this->m_engine.getContext (), vector_toJSON<components>, "toJSON", 0), JS_PROP_ENUMERABLE
++    );
+ 
+     JS_SetClassProto (this->m_engine.getContext (), this->m_classId, m_prototype);
+     JS_FreeValue (this->m_engine.getContext (), ctor);
+diff --git a/src/WallpaperEngine/Scripting/ScriptEngine.cpp b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+index e93c249..ea87941 100644
+--- a/src/WallpaperEngine/Scripting/ScriptEngine.cpp
++++ b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+@@ -7,6 +7,7 @@
+ #include "Modules/ScriptModule.h"
+ #include "ScriptPropertiesObject.h"
+ #include "ScriptableObject.h"
++#include "WallpaperEngine/Assets/AssetLoadException.h"
+ #include "WallpaperEngine/Audio/AudioContext.h"
+ #include "WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.h"
+ #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+@@ -16,6 +17,7 @@
+ #include "WallpaperEngine/Render/Wallpapers/CScene.h"
+ #include "WallpaperEngine/Scripting/Builtins.generated.h"
+ #include "quickjs.h"
++#include "stb_image.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -781,6 +783,7 @@ void ScriptEngine::queueScript (const std::string& key, DynamicValue& currentVal
+ 	return;
+     }
+     inserted.first->second.module = ns;
++    this->m_scriptModuleOrder.push_back (key);
+     // Defer init() and update() until the first tick() so all scene objects and
+     // their top-level module code (shared.* registries, etc.) exist first.
+ }
+@@ -802,8 +805,13 @@ void ScriptEngine::tick () {
+ 	this->notifyMediaUpdate (*pendingMedia);
+     }
+ 
+-    // Run deferred init() across all modules before any update() runs
+-    for (auto& module : this->m_scriptModules | std::views::values) {
++    // Run deferred init() across all modules in scene insertion order before any update() runs
++    for (const auto& key : this->m_scriptModuleOrder) {
++	auto it = this->m_scriptModules.find (key);
++	if (it == this->m_scriptModules.end ()) {
++	    continue;
++	}
++	auto& module = it->second;
+ 	if (JS_IsUndefined (module.module) || module.initialized) {
+ 	    continue;
+ 	}
+@@ -828,8 +836,13 @@ void ScriptEngine::tick () {
+ 	JS_FreeValue (this->m_context, initArgs[0]);
+     }
+ 
+-    // run all update methods
+-    for (auto& module : this->m_scriptModules | std::views::values) {
++    // run all update methods in scene insertion order
++    for (const auto& key : this->m_scriptModuleOrder) {
++	auto it = this->m_scriptModules.find (key);
++	if (it == this->m_scriptModules.end ()) {
++	    continue;
++	}
++	auto& module = it->second;
+ 	if (JS_IsUndefined (module.module)) {
+ 	    continue;
+ 	}
+@@ -860,15 +873,153 @@ void ScriptEngine::tick () {
+     }
+ }
+ 
++namespace {
++int thumb_stbi_read (void* user, char* data, int size) {
++    auto* stream = static_cast<WallpaperEngine::Data::Utils::ReadStream*> (user);
++    stream->read (data, size);
++    return static_cast<int> (stream->gcount ());
++}
++void thumb_stbi_skip (void* user, int n) {
++    static_cast<WallpaperEngine::Data::Utils::ReadStream*> (user)->seekg (n, std::ios::cur);
++}
++int thumb_stbi_eof (void* user) { return static_cast<WallpaperEngine::Data::Utils::ReadStream*> (user)->eof (); }
++
++bool extractDominantColors (
++    const WallpaperEngine::Render::Wallpapers::CScene& scene, glm::vec3& primary, glm::vec3& secondary,
++    glm::vec3& tertiary, glm::vec3& highContrast
++) {
++    try {
++	auto contents = scene.getScene ().project.assetLocator->read ("$mediaThumbnail");
++	stbi_io_callbacks callbacks = { .read = thumb_stbi_read, .skip = thumb_stbi_skip, .eof = thumb_stbi_eof };
++	int width = 0, height = 0, channels = 0;
++	unsigned char* pixels
++	    = stbi_load_from_callbacks (&callbacks, contents.get (), &width, &height, &channels, 4);
++	if (pixels == nullptr || width <= 0 || height <= 0) {
++	    if (pixels != nullptr) {
++		stbi_image_free (pixels);
++	    }
++	    return false;
++	}
++	WallpaperEngine::Data::Utils::ScopeGuard guard ([pixels] () { stbi_image_free (pixels); });
++
++	struct Bucket {
++	    double r = 0.0;
++	    double g = 0.0;
++	    double b = 0.0;
++	    double weight = 0.0;
++	};
++	std::array<Bucket, 512> buckets {};
++
++	const int stepX = std::max (1, width / 64);
++	const int stepY = std::max (1, height / 64);
++	double totalWeight = 0.0;
++
++	for (int y = 0; y < height; y += stepY) {
++	    for (int x = 0; x < width; x += stepX) {
++		const size_t idx
++		    = (static_cast<size_t> (y) * static_cast<size_t> (width) + static_cast<size_t> (x)) * 4;
++		if (pixels[idx + 3] < 32) {
++		    continue;
++		}
++		const double r = pixels[idx + 0] / 255.0;
++		const double g = pixels[idx + 1] / 255.0;
++		const double b = pixels[idx + 2] / 255.0;
++		const double maxC = std::max ({ r, g, b });
++		const double minC = std::min ({ r, g, b });
++		const double sat = (maxC > 1e-4) ? ((maxC - minC) / maxC) : 0.0;
++		const double w = 1.0 + 1.5 * sat;
++
++		const size_t bi = (static_cast<size_t> (pixels[idx + 0] >> 5) << 6)
++		    | (static_cast<size_t> (pixels[idx + 1] >> 5) << 3)
++		    | static_cast<size_t> (pixels[idx + 2] >> 5);
++		buckets[bi].r += r * w;
++		buckets[bi].g += g * w;
++		buckets[bi].b += b * w;
++		buckets[bi].weight += w;
++		totalWeight += w;
++	    }
++	}
++
++	if (totalWeight <= 0.0) {
++	    return false;
++	}
++
++	struct Candidate {
++	    glm::vec3 color;
++	    double weight;
++	};
++	std::vector<Candidate> candidates;
++	candidates.reserve (64);
++	for (const auto& bk : buckets) {
++	    if (bk.weight > 0.0) {
++		candidates.push_back ({
++		    glm::vec3 (
++			static_cast<float> (bk.r / bk.weight), static_cast<float> (bk.g / bk.weight),
++			static_cast<float> (bk.b / bk.weight)
++		    ),
++		    bk.weight,
++		});
++	    }
++	}
++	std::sort (candidates.begin (), candidates.end (), [] (const Candidate& a, const Candidate& b) {
++	    return a.weight > b.weight;
++	});
++
++	primary = candidates[0].color;
++	secondary = glm::clamp (primary * 0.65f, 0.0f, 1.0f);
++	tertiary = glm::clamp (primary * 1.25f + glm::vec3 (0.05f), 0.0f, 1.0f);
++
++	bool foundSecondary = false;
++	for (size_t i = 1; i < candidates.size (); i++) {
++	    if (glm::distance (candidates[i].color, primary) >= 0.22f) {
++		secondary = candidates[i].color;
++		foundSecondary = true;
++		break;
++	    }
++	}
++	for (size_t i = 1; i < candidates.size (); i++) {
++	    if (glm::distance (candidates[i].color, primary) >= 0.22f
++		&& (!foundSecondary || glm::distance (candidates[i].color, secondary) >= 0.22f)) {
++		tertiary = candidates[i].color;
++		break;
++	    }
++	}
++
++	const float luma = 0.2126f * primary.r + 0.7152f * primary.g + 0.0722f * primary.b;
++	highContrast = (luma < 0.5f) ? glm::vec3 (1.0f, 1.0f, 1.0f) : glm::vec3 (0.05f, 0.05f, 0.05f);
++	return true;
++    } catch (const std::exception&) {
++	return false;
++    }
++}
++} // namespace
++
+ void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media) {
+     JSContext* ctx = this->m_context;
+ 
+-    DynamicValue primaryColorValue (glm::vec3 (0.12f, 0.12f, 0.12f));
+-    DynamicValue secondaryColorValue (glm::vec3 (0.0f, 0.0f, 0.0f));
+-    DynamicValue tertiaryColorValue (glm::vec3 (0.25f, 0.25f, 0.25f));
+-    DynamicValue highContrastColorValue (glm::vec3 (1.0f, 1.0f, 1.0f));
++    if (media.url.has_value ()) {
++	if (*media.url != this->m_cachedThumbnailUrl) {
++	    this->m_cachedThumbnailUrl = *media.url;
++	    glm::vec3 p (0.12f, 0.12f, 0.12f), s (0.0f, 0.0f, 0.0f), t (0.25f, 0.25f, 0.25f), hc (1.0f, 1.0f, 1.0f);
++	    extractDominantColors (this->m_scene, p, s, t, hc);
++	    this->m_cachedPrimaryColor = p;
++	    this->m_cachedSecondaryColor = s;
++	    this->m_cachedTertiaryColor = t;
++	    this->m_cachedHighContrastColor = hc;
++	}
++    } else {
++	this->m_cachedThumbnailUrl.clear ();
++	this->m_cachedPrimaryColor = glm::vec3 (0.12f, 0.12f, 0.12f);
++	this->m_cachedSecondaryColor = glm::vec3 (0.0f, 0.0f, 0.0f);
++	this->m_cachedTertiaryColor = glm::vec3 (0.25f, 0.25f, 0.25f);
++	this->m_cachedHighContrastColor = glm::vec3 (1.0f, 1.0f, 1.0f);
++    }
++
++    DynamicValue primaryColorValue (this->m_cachedPrimaryColor);
++    DynamicValue secondaryColorValue (this->m_cachedSecondaryColor);
++    DynamicValue tertiaryColorValue (this->m_cachedTertiaryColor);
++    DynamicValue highContrastColorValue (this->m_cachedHighContrastColor);
+ 
+-    // TODO: PROCESS THESE COLORS INSTEAD OF HARDCODING THEM
+     JSValue primaryColor = this->m_adapters.vec3->instantiate (primaryColorValue, true);
+     JSValue secondaryColor = this->m_adapters.vec3->instantiate (secondaryColorValue, true);
+     JSValue tertiaryColor = this->m_adapters.vec3->instantiate (tertiaryColorValue, true);
+@@ -907,7 +1058,12 @@ void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media
+     JSValue mediaThumbnailArgs[] = { mediaThumbnailEvent };
+     JSValue mediaStatusArgs[] = { mediaStatusEvent };
+ 
+-    for (auto& module : this->m_scriptModules | std::views::values) {
++    for (const auto& key : this->m_scriptModuleOrder) {
++	auto it = this->m_scriptModules.find (key);
++	if (it == this->m_scriptModules.end ()) {
++	    continue;
++	}
++	auto& module = it->second;
+ 	if (JS_IsUndefined (module.module)) {
+ 	    continue;
+ 	}
+diff --git a/src/WallpaperEngine/Scripting/ScriptEngine.h b/src/WallpaperEngine/Scripting/ScriptEngine.h
+index 1258c7b..1c8636a 100644
+--- a/src/WallpaperEngine/Scripting/ScriptEngine.h
++++ b/src/WallpaperEngine/Scripting/ScriptEngine.h
+@@ -164,9 +164,16 @@ private:
+ 
+     std::map<std::string, std::unique_ptr<Modules::ScriptModule>> m_modules = {};
+     std::map<std::string, LoadedModule> m_scriptModules = {};
++    std::vector<std::string> m_scriptModuleOrder = {};
+ 
+     LoadedModule* m_runningModule = nullptr;
+ 
++    std::string m_cachedThumbnailUrl = {};
++    glm::vec3 m_cachedPrimaryColor { 0.12f, 0.12f, 0.12f };
++    glm::vec3 m_cachedSecondaryColor { 0.0f, 0.0f, 0.0f };
++    glm::vec3 m_cachedTertiaryColor { 0.25f, 0.25f, 0.25f };
++    glm::vec3 m_cachedHighContrastColor { 1.0f, 1.0f, 1.0f };
++
+     ScriptLayerHandle m_nextLayerId = 1;
+     bool m_layerRegistryReady = false;
+     std::map<ScriptLayerHandle, bool> m_layerInitialized;
+-- 
+2.56.1
+

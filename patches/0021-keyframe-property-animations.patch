@@ -1,0 +1,487 @@
+From 619a242db63b414caf27c730e8fa7a1be3b5af5f Mon Sep 17 00:00:00 2001
+From: joviva <joviva@localhost>
+Date: Sat, 12 Dec 2026 00:36:23 +0100
+Subject: [PATCH 21/23] Support keyframe property animations and live pointer
+ renderable uniforms
+
+---
+ .../Data/Model/DynamicValue.cpp               | 162 ++++++++++++++++++
+ src/WallpaperEngine/Data/Model/DynamicValue.h |  33 ++++
+ .../Data/Parsers/DynamicValueParser.cpp       |  64 +++++++
+ .../Render/Objects/Effects/CPass.cpp          |  15 +-
+ .../Render/Wallpapers/CScene.cpp              |  80 ++++++++-
+ .../Render/Wallpapers/CScene.h                |   2 +
+ 6 files changed, 348 insertions(+), 8 deletions(-)
+
+diff --git a/src/WallpaperEngine/Data/Model/DynamicValue.cpp b/src/WallpaperEngine/Data/Model/DynamicValue.cpp
+index d41028f..23b964b 100644
+--- a/src/WallpaperEngine/Data/Model/DynamicValue.cpp
++++ b/src/WallpaperEngine/Data/Model/DynamicValue.cpp
+@@ -1,6 +1,9 @@
+ #include "DynamicValue.h"
+ #include "UserSetting.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+ #include "WallpaperEngine/Logging/Log.h"
+ #include "WallpaperEngine/Scripting/ScriptEngine.h"
+@@ -296,6 +299,165 @@ void DynamicValue::setProperties (std::map<std::string, UserSettingUniquePtr> pr
+     this->m_properties = std::move (properties);
+ }
+ 
++namespace {
++float evalCubicBezier (float p0, float p1, float p2, float p3, float t) {
++    const float u = 1.0f - t;
++    return u * u * u * p0 + 3.0f * u * u * t * p1 + 3.0f * u * t * t * p2 + t * t * t * p3;
++}
++
++float evalChannel (const std::vector<Keyframe>& channel, float frame) {
++    if (channel.empty ()) {
++	return 0.0f;
++    }
++    if (frame <= channel.front ().frame || channel.size () == 1) {
++	return channel.front ().value;
++    }
++    if (frame >= channel.back ().frame) {
++	return channel.back ().value;
++    }
++
++    auto it = std::upper_bound (
++	channel.begin (), channel.end (), frame, [] (float f, const Keyframe& kf) { return f < kf.frame; }
++    );
++    const Keyframe& k1 = *it;
++    const Keyframe& k0 = *std::prev (it);
++    const float dx = k1.frame - k0.frame;
++    if (dx <= 1e-6f) {
++	return k0.value;
++    }
++
++    if (!k0.front.enabled && !k1.back.enabled) {
++	const float u = (frame - k0.frame) / dx;
++	return k0.value + u * (k1.value - k0.value);
++    }
++
++    const float p0x = k0.frame;
++    const float p0y = k0.value;
++    const float p3x = k1.frame;
++    const float p3y = k1.value;
++
++    const float p1x = k0.front.enabled ? (p0x + std::clamp (k0.front.x, 0.0f, dx)) : (p0x + dx / 3.0f);
++    const float p1y = k0.front.enabled ? (p0y + k0.front.y) : (p0y + (p3y - p0y) / 3.0f);
++    const float p2x = k1.back.enabled ? (p3x + std::clamp (k1.back.x, -dx, 0.0f)) : (p3x - dx / 3.0f);
++    const float p2y = k1.back.enabled ? (p3y + k1.back.y) : (p3y - (p3y - p0y) / 3.0f);
++
++    float lo = 0.0f;
++    float hi = 1.0f;
++    for (int i = 0; i < 14; i++) {
++	const float mid = 0.5f * (lo + hi);
++	if (evalCubicBezier (p0x, p1x, p2x, p3x, mid) < frame) {
++	    lo = mid;
++	} else {
++	    hi = mid;
++	}
++    }
++    return evalCubicBezier (p0y, p1y, p2y, p3y, 0.5f * (lo + hi));
++}
++} // namespace
++
++void DynamicValue::setAnimation (KeyframeAnimation animation) {
++    for (auto& ch : animation.channels) {
++	std::sort (ch.begin (), ch.end (), [] (const Keyframe& a, const Keyframe& b) { return a.frame < b.frame; });
++    }
++    this->m_animation = std::move (animation);
++}
++
++bool DynamicValue::hasAnimation () const {
++    return this->m_animation.has_value () && !this->m_animation->channels.empty ();
++}
++
++void DynamicValue::updateAnimation (float timeSeconds) {
++    if (!this->m_animation.has_value () || this->m_animation->paused || this->m_animation->channels.empty ()) {
++	return;
++    }
++
++    const auto& anim = *this->m_animation;
++    float length = anim.length;
++    if (length <= 0.0f) {
++	for (const auto& ch : anim.channels) {
++	    if (!ch.empty ()) {
++		length = std::max (length, ch.back ().frame);
++	    }
++	}
++    }
++
++    float frame = std::max (0.0f, timeSeconds) * anim.fps;
++    if (length > 0.0f) {
++	switch (anim.mode) {
++	    case KeyframeAnimationMode::Single:
++		frame = std::clamp (frame, 0.0f, length);
++		break;
++	    case KeyframeAnimationMode::Mirror: {
++		const float period = length * 2.0f;
++		float m = std::fmod (frame, period);
++		if (m < 0.0f) {
++		    m += period;
++		}
++		frame = (m <= length) ? m : (period - m);
++		break;
++	    }
++	    case KeyframeAnimationMode::Loop:
++	    default:
++		frame = std::fmod (frame, length);
++		if (frame < 0.0f) {
++		    frame += length;
++		}
++		break;
++	}
++    }
++
++    const auto sampleChannel = [&] (size_t idx, float fallback) -> float {
++	if (idx < anim.channels.size () && !anim.channels[idx].empty ()) {
++	    return evalChannel (anim.channels[idx], frame);
++	}
++	return fallback;
++    };
++
++    switch (this->m_type) {
++	case UnderlyingType::Vec2: {
++	    glm::vec2 v = this->m_vec2;
++	    v.x = sampleChannel (0, v.x);
++	    v.y = sampleChannel (1, v.y);
++	    this->update (v, UpdateSource::Script);
++	    break;
++	}
++	case UnderlyingType::Vec3: {
++	    glm::vec3 v = this->m_vec3;
++	    v.x = sampleChannel (0, v.x);
++	    v.y = sampleChannel (1, v.y);
++	    v.z = sampleChannel (2, v.z);
++	    this->update (v, UpdateSource::Script);
++	    break;
++	}
++	case UnderlyingType::Vec4: {
++	    glm::vec4 v = this->m_vec4;
++	    v.x = sampleChannel (0, v.x);
++	    v.y = sampleChannel (1, v.y);
++	    v.z = sampleChannel (2, v.z);
++	    v.w = sampleChannel (3, v.w);
++	    this->update (v, UpdateSource::Script);
++	    break;
++	}
++	case UnderlyingType::Boolean: {
++	    const float v = sampleChannel (0, this->m_bool ? 1.0f : 0.0f);
++	    this->update (v >= 0.5f, UpdateSource::Script);
++	    break;
++	}
++	case UnderlyingType::Int: {
++	    const float v = sampleChannel (0, static_cast<float> (this->m_int));
++	    this->update (static_cast<int> (std::lround (v)), UpdateSource::Script);
++	    break;
++	}
++	case UnderlyingType::Float:
++	case UnderlyingType::Null:
++	default: {
++	    const float v = sampleChannel (0, this->m_float);
++	    this->update (v, UpdateSource::Script);
++	    break;
++	}
++    }
++}
++
+ void DynamicValue::propagate (UpdateSource source) const {
+     for (const auto& callback : this->m_listeners) {
+ 	callback (*this, source);
+diff --git a/src/WallpaperEngine/Data/Model/DynamicValue.h b/src/WallpaperEngine/Data/Model/DynamicValue.h
+index 4843dca..cbf9937 100644
+--- a/src/WallpaperEngine/Data/Model/DynamicValue.h
++++ b/src/WallpaperEngine/Data/Model/DynamicValue.h
+@@ -10,10 +10,38 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <vector>
+ 
+ namespace WallpaperEngine::Data::Model {
+ class DynamicValue;
+ 
++struct KeyframeHandle {
++    bool enabled = false;
++    float x = 0.0f;
++    float y = 0.0f;
++};
++
++struct Keyframe {
++    float frame = 0.0f;
++    float value = 0.0f;
++    KeyframeHandle back;
++    KeyframeHandle front;
++};
++
++enum class KeyframeAnimationMode {
++    Loop,
++    Single,
++    Mirror,
++};
++
++struct KeyframeAnimation {
++    std::vector<std::vector<Keyframe>> channels;
++    float fps = 30.0f;
++    float length = 0.0f;
++    KeyframeAnimationMode mode = KeyframeAnimationMode::Loop;
++    bool paused = false;
++};
++
+ struct ConditionInfo {
+     std::string name;
+     std::string condition;
+@@ -137,6 +165,10 @@ public:
+      */
+     void setProperties (std::map<std::string, UserSettingUniquePtr> properties);
+ 
++    void setAnimation (KeyframeAnimation animation);
++    [[nodiscard]] bool hasAnimation () const;
++    void updateAnimation (float timeSeconds);
++
+ private:
+     /**
+      * Notifies any listeners that the value has changed
+@@ -147,6 +179,7 @@ private:
+     std::list<std::function<void (const DynamicValue&, UpdateSource)>> m_listeners = {};
+     std::vector<std::function<void ()>> m_connections = {};
+     std::optional<std::string> m_scriptSource = std::nullopt;
++    std::optional<KeyframeAnimation> m_animation = std::nullopt;
+ 
+     glm::vec4 m_vec4 = {};
+     glm::vec3 m_vec3 = {};
+diff --git a/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp b/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
+index 777fa1a..2404858 100644
+--- a/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
++++ b/src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
+@@ -76,5 +76,69 @@ DynamicValueUniquePtr DynamicValueParser::parse (const json& data, const Propert
+ 	value->setScriptSource (scriptSource.value ());
+     }
+ 
++    if (data.is_object ()) {
++	if (const auto animOpt = data.optional ("animation"); animOpt.has_value () && animOpt->is_object ()) {
++	    const auto& animJson = *animOpt;
++	    KeyframeAnimation anim;
++
++	    if (const auto opts = animJson.optional ("options"); opts.has_value () && opts->is_object ()) {
++		anim.fps = opts->optional ("fps", 30.0f);
++		if (anim.fps <= 0.0f) {
++		    anim.fps = 30.0f;
++		}
++		anim.length = opts->optional ("length", 0.0f);
++		const std::string mode = opts->optional<std::string> ("mode", "loop");
++		if (mode == "single") {
++		    anim.mode = KeyframeAnimationMode::Single;
++		} else if (mode == "mirror") {
++		    anim.mode = KeyframeAnimationMode::Mirror;
++		} else {
++		    anim.mode = KeyframeAnimationMode::Loop;
++		}
++	    }
++
++	    const auto parseHandle = [] (const json& kfJson, const char* key) -> KeyframeHandle {
++		KeyframeHandle handle;
++		if (const auto h = kfJson.optional (key); h.has_value () && h->is_object ()) {
++		    handle.enabled = h->optional ("enabled", false);
++		    handle.x = h->optional ("x", 0.0f);
++		    handle.y = h->optional ("y", 0.0f);
++		}
++		return handle;
++	    };
++
++	    bool hasAnyKeyframes = false;
++	    const char* channelKeys[4] = { "c0", "c1", "c2", "c3" };
++	    anim.channels.resize (4);
++	    for (size_t c = 0; c < 4; c++) {
++		if (const auto ch = animJson.optional (channelKeys[c]); ch.has_value () && ch->is_array ()) {
++		    for (const auto& kfJson : *ch) {
++			if (!kfJson.is_object ()) {
++			    continue;
++			}
++			Keyframe kf;
++			kf.frame = kfJson.optional ("frame", 0.0f);
++			kf.value = kfJson.optional ("value", 0.0f);
++			kf.back = parseHandle (kfJson, "back");
++			kf.front = parseHandle (kfJson, "front");
++			anim.channels[c].push_back (kf);
++			hasAnyKeyframes = true;
++		    }
++		}
++	    }
++
++	    // If the same property carries a script calling getAnimation() (e.g.
++	    // triggered on media events), leave the animation paused rather than
++	    // auto-playing at t=0.
++	    if (scriptSource.has_value () && scriptSource->find ("getAnimation") != std::string::npos) {
++		anim.paused = true;
++	    }
++
++	    if (hasAnyKeyframes) {
++		value->setAnimation (std::move (anim));
++	    }
++	}
++    }
++
+     return value;
+ }
+\ No newline at end of file
+diff --git a/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp b/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
+index a3b2030..7cccfee 100644
+--- a/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
++++ b/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
+@@ -988,14 +988,15 @@ void CPass::setupUniforms () {
+     this->addUniform ("g_LightAmbientColor", sceneData.colors.ambient->value->getVec3 ());
+     this->addUniform ("g_LightSkylightColor", sceneData.colors.skylight->value->getVec3 ());
+     this->setupLightUniforms ();
+-    // register variables like brightness and alpha with some default value
+-    this->addUniform ("g_Brightness", renderable.getBrightness ());
+-    this->addUniform ("g_UserAlpha", renderable.getUserAlpha ());
+-    this->addUniform ("g_Alpha", renderable.getAlpha ());
+-    this->addUniform ("g_Color", renderable.getColor ());
+-    this->addUniform ("g_Color4", renderable.getColor4 ());
++    // register variables like brightness and alpha as live pointers so keyframe
++    // animations and scripts updating DynamicValue take effect every frame
++    this->addUniform ("g_Brightness", &renderable.getBrightness ());
++    this->addUniform ("g_UserAlpha", &renderable.getUserAlpha ());
++    this->addUniform ("g_Alpha", &renderable.getAlpha ());
++    this->addUniform ("g_Color", &renderable.getColor ());
++    this->addUniform ("g_Color4", &renderable.getColor4 ());
+     if (!this->m_uniforms.contains ("g_CompositeColor")) {
+-	this->addUniform ("g_CompositeColor", renderable.getCompositeColor ());
++	this->addUniform ("g_CompositeColor", &renderable.getCompositeColor ());
+     }
+     // add some external variables
+     this->addUniform ("g_Time", &g_Time);
+diff --git a/src/WallpaperEngine/Render/Wallpapers/CScene.cpp b/src/WallpaperEngine/Render/Wallpapers/CScene.cpp
+index 4933440..3e0d32d 100644
+--- a/src/WallpaperEngine/Render/Wallpapers/CScene.cpp
++++ b/src/WallpaperEngine/Render/Wallpapers/CScene.cpp
+@@ -164,6 +164,79 @@ CScene::CScene (
+ 
+ 	this->m_objectsByRenderOrder.push_back (this->m_bloomObject);
+     }
++
++    this->collectAnimatedValues ();
++}
++
++void CScene::collectAnimatedValues () {
++    const auto addIfAnimated = [this] (const UserSettingUniquePtr& setting) {
++	if (setting && setting->value && setting->value->hasAnimation ()) {
++	    this->m_animatedValues.push_back (setting->value.get ());
++	}
++    };
++
++    for (const auto& obj : this->getScene ().objects) {
++	if (!obj) {
++	    continue;
++	}
++	addIfAnimated (obj->origin);
++	addIfAnimated (obj->groupScale);
++	addIfAnimated (obj->groupAngles);
++	addIfAnimated (obj->groupVisible);
++
++	if (obj->is<Image> ()) {
++	    const auto* img = obj->as<Image> ();
++	    addIfAnimated (img->scale);
++	    addIfAnimated (img->angles);
++	    addIfAnimated (img->visible);
++	    addIfAnimated (img->alpha);
++	    addIfAnimated (img->color);
++	    addIfAnimated (img->brightness);
++	    addIfAnimated (img->parallaxDepth);
++
++	    for (const auto& eff : img->effects) {
++		if (!eff) {
++		    continue;
++		}
++		addIfAnimated (eff->visible);
++		for (const auto& passOverride : eff->passOverrides) {
++		    if (!passOverride) {
++			continue;
++		    }
++		    for (const auto& [name, constant] : passOverride->constants) {
++			addIfAnimated (constant);
++		    }
++		}
++	    }
++	} else if (obj->is<Text> ()) {
++	    const auto* txt = obj->as<Text> ();
++	    addIfAnimated (txt->pointSize);
++	    addIfAnimated (txt->scale);
++	    addIfAnimated (txt->color);
++	    addIfAnimated (txt->alpha);
++	    addIfAnimated (txt->visible);
++	} else if (obj->is<Particle> ()) {
++	    const auto* part = obj->as<Particle> ();
++	    addIfAnimated (part->scale);
++	    addIfAnimated (part->angles);
++	    addIfAnimated (part->visible);
++	    addIfAnimated (part->instanceOverride.alpha);
++	    addIfAnimated (part->instanceOverride.size);
++	    addIfAnimated (part->instanceOverride.lifetime);
++	    addIfAnimated (part->instanceOverride.rate);
++	    addIfAnimated (part->instanceOverride.speed);
++	    addIfAnimated (part->instanceOverride.count);
++	    addIfAnimated (part->instanceOverride.color);
++	    addIfAnimated (part->instanceOverride.colorn);
++	} else if (obj->is<Light> ()) {
++	    const auto* light = obj->as<Light> ();
++	    addIfAnimated (light->color);
++	    addIfAnimated (light->intensity);
++	    addIfAnimated (light->radius);
++	    addIfAnimated (light->angles);
++	    addIfAnimated (light->visible);
++	}
++    }
+ }
+ 
+ CScene::~CScene () {
+@@ -245,7 +318,7 @@ Render::CObject* CScene::dispatchObjectType (const Object& object) {
+ 	renderObject = new Objects::CParticle (*this, particleData);
+     } else {
+ 	sLog.error ("Unknown object type, creating placeholder, empty object: ", object.id);
+-	renderObject = new CObject (*this, object);
++	renderObject = new Scripting::ScriptableObject (*this, object);
+     }
+ 
+     try {
+@@ -315,6 +388,11 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
+ 	    = glm::mix (this->m_parallaxDisplacement, (centeredMouse * amount) * influence, delay);
+     }
+ 
++    // tick keyframe animations before scripts so animated properties advance each frame
++    for (DynamicValue* animVal : this->m_animatedValues) {
++	animVal->updateAnimation (g_Time);
++    }
++
+     // run a tick in the javascript logic
+     this->getScriptEngine ().tick ();
+ 
+diff --git a/src/WallpaperEngine/Render/Wallpapers/CScene.h b/src/WallpaperEngine/Render/Wallpapers/CScene.h
+index 9e12f3f..4448b24 100644
+--- a/src/WallpaperEngine/Render/Wallpapers/CScene.h
++++ b/src/WallpaperEngine/Render/Wallpapers/CScene.h
+@@ -55,6 +55,7 @@ private:
+     Render::CObject* createObject (const Object& object);
+     Render::CObject* dispatchObjectType (const Object& object);
+     void addObjectToRenderOrder (const Object& object);
++    void collectAnimatedValues ();
+ 
+     std::unique_ptr<Scripting::ScriptEngine> m_scriptEngine;
+     std::unique_ptr<Camera> m_camera;
+@@ -63,6 +64,7 @@ private:
+     std::map<int, CObject*> m_objects = {};
+     std::vector<CObject*> m_objectsByRenderOrder = {};
+     std::vector<DynamicValue*> m_scriptedValues = {};
++    std::vector<DynamicValue*> m_animatedValues = {};
+     glm::vec2 m_mousePosition = {};
+     glm::vec2 m_mousePositionLast = {};
+     glm::vec2 m_mousePositionNormalized = {};
+-- 
+2.56.1
+

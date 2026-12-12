@@ -1,0 +1,106 @@
+From 6cdcdb13dabc79c60246f2fad3199f3c273ffec2 Mon Sep 17 00:00:00 2001
+From: joviva <joviva@localhost>
+Date: Sat, 12 Dec 2026 00:36:23 +0100
+Subject: [PATCH 19/23] Fix normalized integer RGB colors, comma-separated
+ vectors, and screenshot delay clamp
+
+---
+ .../Application/ApplicationContext.cpp        |  2 +-
+ .../Data/Builders/ColorBuilder.cpp            | 15 ++++++++++-
+ .../Data/Builders/VectorBuilder.h             | 27 +++++++++++++++++--
+ 3 files changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/src/WallpaperEngine/Application/ApplicationContext.cpp b/src/WallpaperEngine/Application/ApplicationContext.cpp
+index e4c7cbd..5bd1c78 100644
+--- a/src/WallpaperEngine/Application/ApplicationContext.cpp
++++ b/src/WallpaperEngine/Application/ApplicationContext.cpp
+@@ -678,7 +678,7 @@ void ApplicationContext::loadSettingsFromArgv () {
+ 
+ 	this->settings.audio.volume = std::max (0, std::min (this->settings.audio.volume, 128));
+ 	this->settings.screenshot.delay
+-	    = std::max<uint32_t> (0, std::min<uint32_t> (this->settings.screenshot.delay, 5));
++	    = std::max<uint32_t> (0, std::min<uint32_t> (this->settings.screenshot.delay, 10000));
+ 
+ 	// use std::cout on this in case logging is disabled, this way it's easy to look at what is running
+ 	std::stringbuf buffer;
+diff --git a/src/WallpaperEngine/Data/Builders/ColorBuilder.cpp b/src/WallpaperEngine/Data/Builders/ColorBuilder.cpp
+index e13a2d5..fcd024b 100644
+--- a/src/WallpaperEngine/Data/Builders/ColorBuilder.cpp
++++ b/src/WallpaperEngine/Data/Builders/ColorBuilder.cpp
+@@ -59,7 +59,20 @@ WallpaperEngine::Data::Builders::ColorBuilder::parse (const std::string& value,
+ 	const auto final = vectorSize == 3 ? glm::ivec4 (VectorBuilder::parse<glm::ivec3> (copy), alpha * 255)
+ 					   : VectorBuilder::parse<glm::ivec4> (copy);
+ 
+-	return { final.r / 255.0f, final.g / 255.0f, final.b / 255.0f, final.a / 255.0f };
++	// Wallpaper Engine stores normalized 0..1 colors as "1 0 0" without decimals.
++	// Only treat integer values as 0..255 when at least one RGB channel exceeds 1.
++	const bool isByteRange = (final.r > 1 || final.g > 1 || final.b > 1)
++	    || (vectorSize == 4 && final.a > 1);
++	if (isByteRange) {
++	    return { final.r / 255.0f, final.g / 255.0f, final.b / 255.0f, final.a / 255.0f };
++	}
++
++	return {
++	    static_cast<float> (final.r),
++	    static_cast<float> (final.g),
++	    static_cast<float> (final.b),
++	    vectorSize == 4 ? static_cast<float> (final.a) : alpha,
++	};
+     }
+ 
+     return Model::Color (
+diff --git a/src/WallpaperEngine/Data/Builders/VectorBuilder.h b/src/WallpaperEngine/Data/Builders/VectorBuilder.h
+index 605d3fb..94c2a8b 100644
+--- a/src/WallpaperEngine/Data/Builders/VectorBuilder.h
++++ b/src/WallpaperEngine/Data/Builders/VectorBuilder.h
+@@ -23,6 +23,27 @@ class VectorBuilder {
+     template <typename type> static type convert (const char* str);
+ 
+ public:
++    static std::string normalizeSeparators (const std::string& str) {
++	std::string out;
++	out.reserve (str.size ());
++	bool prevSpace = true;
++	for (char c : str) {
++	    if (c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
++		if (!prevSpace) {
++		    out.push_back (' ');
++		    prevSpace = true;
++		}
++	    } else {
++		out.push_back (c);
++		prevSpace = false;
++	    }
++	}
++	if (!out.empty () && out.back () == ' ') {
++	    out.pop_back ();
++	}
++	return out;
++    }
++
+     /**
+      * Takes the string and returns the vector size (2, 3 or 4)
+      *
+@@ -32,7 +53,8 @@ public:
+      * @return
+      */
+     static int preparseSize (const std::string& str) {
+-	const char* p = str.c_str ();
++	const std::string normalized = normalizeSeparators (str);
++	const char* p = normalized.c_str ();
+ 	const char* first = strchr (p, ' ');
+ 	const char* second = first ? strchr (first + 1, ' ') : nullptr;
+ 	const char* third = second ? strchr (second + 1, ' ') : nullptr;
+@@ -70,7 +92,8 @@ public:
+ 	// ensure a valid type is used, only 1 to 4 vectors are supported
+ 	static_assert (length >= 1 && length <= 4, "Invalid vector length");
+ 
+-	const char* p = str.c_str ();
++	const std::string normalized = normalizeSeparators (str);
++	const char* p = normalized.c_str ();
+ 
+ 	// get up to 4 spaces
+ 	const char* first = strchr (p, ' ');
+-- 
+2.56.1
+
