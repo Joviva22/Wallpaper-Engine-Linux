@@ -1,4 +1,4 @@
-From 70c5f0c06a1e6ec24e512ed5067cf626743fef87 Mon Sep 17 00:00:00 2001
+From 0868184a84cdcc7a9662e96bbebbb0ea5265262f Mon Sep 17 00:00:00 2001
 From: joviva <joviva@localhost>
 Date: Sat, 12 Dec 2026 13:15:16 +0100
 Subject: [PATCH] Add 3D .mdl model rendering, perspective camera, skeletal
@@ -11,17 +11,18 @@ Subject: [PATCH] Add 3D .mdl model rendering, perspective camera, skeletal
  .../Data/Parsers/ObjectParser.cpp             |   42 +-
  .../Data/Parsers/ObjectParser.h               |    2 +
  .../Data/Parsers/WallpaperParser.cpp          |    9 +-
- src/WallpaperEngine/Render/CFBO.cpp           |   13 +-
- src/WallpaperEngine/Render/Camera.cpp         |   25 +
+ src/WallpaperEngine/Render/CFBO.cpp           |   23 +-
+ src/WallpaperEngine/Render/CFBO.h             |    3 +-
+ src/WallpaperEngine/Render/Camera.cpp         |   33 +-
  src/WallpaperEngine/Render/Camera.h           |    7 +
  src/WallpaperEngine/Render/Objects/CImage.cpp |   28 +-
  src/WallpaperEngine/Render/Objects/CImage.h   |    1 +
  .../Render/Objects/CModel3D.cpp               | 1347 +++++++++++++++++
  src/WallpaperEngine/Render/Objects/CModel3D.h |   55 +
  .../Render/Objects/CParticle.cpp              |   49 +
- .../Render/Wallpapers/CScene.cpp              |   79 +-
+ .../Render/Wallpapers/CScene.cpp              |   82 +-
  .../Scripting/Adapters/VectorAdapter.cpp      |   22 +-
- 16 files changed, 1658 insertions(+), 42 deletions(-)
+ 17 files changed, 1678 insertions(+), 46 deletions(-)
  create mode 100644 src/WallpaperEngine/Render/Objects/CModel3D.cpp
  create mode 100644 src/WallpaperEngine/Render/Objects/CModel3D.h
 
@@ -216,25 +217,10 @@ index 506c0ff..6fd9e31 100644
              },
              .objects = parseObjects (objects, project),
 diff --git a/src/WallpaperEngine/Render/CFBO.cpp b/src/WallpaperEngine/Render/CFBO.cpp
-index d925d8f..2a7eee4 100644
+index d925d8f..d659dc6 100644
 --- a/src/WallpaperEngine/Render/CFBO.cpp
 +++ b/src/WallpaperEngine/Render/CFBO.cpp
-@@ -46,6 +46,14 @@ CFBO::CFBO (
- 
-     // set the texture as the colour attachmend #0
-     glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, this->m_texture, 0);
-+    // Attach a depth renderbuffer to the main scene FBO so 3D models can depth-test cleanly.
-+    if (this->m_name == "_rt_FullFrameBuffer") {
-+	glGenRenderbuffers (1, &this->m_depthbuffer);
-+	glBindRenderbuffer (GL_RENDERBUFFER, this->m_depthbuffer);
-+	glRenderbufferStorage (GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, textureWidth, textureHeight);
-+	glFramebufferRenderbuffer (GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, this->m_depthbuffer);
-+	glBindRenderbuffer (GL_RENDERBUFFER, 0);
-+    }
-     // finally set the list of draw buffers
-     glDrawBuffers (1, drawBuffers);
- 
-@@ -80,7 +88,10 @@ CFBO::CFBO (
+@@ -80,7 +80,10 @@ CFBO::CFBO (
  }
  
  CFBO::~CFBO () {
@@ -246,8 +232,54 @@ index d925d8f..2a7eee4 100644
      glDeleteTextures (1, &this->m_texture);
      glDeleteFramebuffers (1, &this->m_framebuffer);
  }
+@@ -97,6 +100,24 @@ GLuint CFBO::getFramebuffer () const { return this->m_framebuffer; }
+ 
+ GLuint CFBO::getDepthbuffer () const { return this->m_depthbuffer; }
+ 
++void CFBO::attachDepthBuffer () const {
++    if (this->m_depthbuffer != GL_NONE || this->m_framebuffer == GL_NONE) {
++	return;
++    }
++    GLint prevFbo = 0;
++    glGetIntegerv (GL_FRAMEBUFFER_BINDING, &prevFbo);
++    glBindFramebuffer (GL_FRAMEBUFFER, this->m_framebuffer);
++    glGenRenderbuffers (1, &this->m_depthbuffer);
++    glBindRenderbuffer (GL_RENDERBUFFER, this->m_depthbuffer);
++    glRenderbufferStorage (
++	GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, static_cast<GLsizei> (this->m_resolution.x),
++	static_cast<GLsizei> (this->m_resolution.y)
++    );
++    glFramebufferRenderbuffer (GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, this->m_depthbuffer);
++    glBindRenderbuffer (GL_RENDERBUFFER, 0);
++    glBindFramebuffer (GL_FRAMEBUFFER, static_cast<GLuint> (prevFbo));
++}
++
+ GLuint CFBO::getTextureID (uint32_t imageIndex) const { return this->m_texture; }
+ 
+ uint32_t CFBO::getTextureWidth (uint32_t imageIndex) const { return this->m_resolution.x; }
+diff --git a/src/WallpaperEngine/Render/CFBO.h b/src/WallpaperEngine/Render/CFBO.h
+index 8805804..ce3982e 100644
+--- a/src/WallpaperEngine/Render/CFBO.h
++++ b/src/WallpaperEngine/Render/CFBO.h
+@@ -21,6 +21,7 @@ public:
+     [[nodiscard]] uint32_t getFlags () const override;
+     [[nodiscard]] GLuint getFramebuffer () const;
+     [[nodiscard]] GLuint getDepthbuffer () const;
++    void attachDepthBuffer () const;
+     [[nodiscard]] GLuint getTextureID (uint32_t imageIndex) const override;
+     [[nodiscard]] uint32_t getTextureWidth (uint32_t imageIndex) const override;
+     [[nodiscard]] uint32_t getTextureHeight (uint32_t imageIndex) const override;
+@@ -41,7 +42,7 @@ public:
+ 
+ private:
+     GLuint m_framebuffer = GL_NONE;
+-    GLuint m_depthbuffer = GL_NONE;
++    mutable GLuint m_depthbuffer = GL_NONE;
+     GLuint m_texture = GL_NONE;
+     glm::vec4 m_resolution = {};
+     float m_scale = 0;
 diff --git a/src/WallpaperEngine/Render/Camera.cpp b/src/WallpaperEngine/Render/Camera.cpp
-index 6655670..3fbe8e0 100644
+index 6655670..d48227d 100644
 --- a/src/WallpaperEngine/Render/Camera.cpp
 +++ b/src/WallpaperEngine/Render/Camera.cpp
 @@ -25,6 +25,12 @@ const glm::mat4& Camera::getProjection () const { return this->m_projection; }
@@ -263,8 +295,19 @@ index 6655670..3fbe8e0 100644
  bool Camera::isOrthogonal () const { return this->m_isOrthogonal; }
  
  Wallpapers::CScene& Camera::getScene () const { return this->m_scene; }
-@@ -49,4 +55,23 @@ void Camera::setOrthogonalProjection (const float width, const float height) {
-     this->m_projection = glm::ortho<float> (-width / 2.0, width / 2.0, -height / 2.0, height / 2.0, nearz, farz);
+@@ -43,10 +49,31 @@ void Camera::setOrthogonalProjection (const float width, const float height) {
+     this->m_width = width;
+     this->m_height = height;
+ 
+-    float nearz = this->m_camera.projection.nearz->value->getFloat ();
+-    float farz = this->m_camera.projection.farz->value->getFloat ();
++    // 2D scene geometry lives at z=0, so orthogonal projection MUST keep z=0 inside [near, far]
++    // (never use 3D general.nearz > 0 here, which would clip every 2D layer).
++    const float nearz = std::min (0.0f, this->m_camera.projection.nearz->value->getFloat ());
++    const float farz = std::max (1000.0f, this->m_camera.projection.farz->value->getFloat ());
+ 
+-    this->m_projection = glm::ortho<float> (-width / 2.0, width / 2.0, -height / 2.0, height / 2.0, nearz, farz);
++    this->m_projection = glm::ortho<float> (-width / 2.0f, width / 2.0f, -height / 2.0f, height / 2.0f, nearz, farz);
      this->m_projection = glm::translate (this->m_projection, this->getEye ());
      this->m_isOrthogonal = true;
 +}
@@ -1883,7 +1926,7 @@ index 444752a..c5a6c0d 100644
      m_modelMatrix = glm::translate (m_modelMatrix, m_transformedOrigin);
      this->applyParallaxToModelMatrix ();
 diff --git a/src/WallpaperEngine/Render/Wallpapers/CScene.cpp b/src/WallpaperEngine/Render/Wallpapers/CScene.cpp
-index 3e0d32d..a5099ef 100644
+index 3e0d32d..2e8a627 100644
 --- a/src/WallpaperEngine/Render/Wallpapers/CScene.cpp
 +++ b/src/WallpaperEngine/Render/Wallpapers/CScene.cpp
 @@ -1,4 +1,5 @@
@@ -1892,7 +1935,7 @@ index 3e0d32d..a5099ef 100644
  #include "WallpaperEngine/Render/Objects/CParticle.h"
  #include "WallpaperEngine/Render/Objects/CSound.h"
  #include "WallpaperEngine/Render/Objects/CText.h"
-@@ -37,41 +38,57 @@ CScene::CScene (
+@@ -37,44 +38,63 @@ CScene::CScene (
      float width = scene->camera.projection.width;
      float height = scene->camera.projection.height;
  
@@ -1973,7 +2016,13 @@ index 3e0d32d..a5099ef 100644
  
      // setup framebuffers here as they're required for the scene setup
      this->setupFramebuffers ();
-@@ -235,6 +252,19 @@ void CScene::collectAnimatedValues () {
++    if (has3DModels && this->m_sceneFBO != nullptr) {
++	this->m_sceneFBO->attachDepthBuffer ();
++    }
+ 
+     const uint32_t sceneWidth = this->m_camera->getWidth ();
+     const uint32_t sceneHeight = this->m_camera->getHeight ();
+@@ -235,6 +255,19 @@ void CScene::collectAnimatedValues () {
  	    addIfAnimated (light->radius);
  	    addIfAnimated (light->angles);
  	    addIfAnimated (light->visible);
@@ -1993,7 +2042,7 @@ index 3e0d32d..a5099ef 100644
  	}
      }
  }
-@@ -303,6 +333,8 @@ Render::CObject* CScene::dispatchObjectType (const Object& object) {
+@@ -303,6 +336,8 @@ Render::CObject* CScene::dispatchObjectType (const Object& object) {
  
      if (object.is<Image> ()) {
  	renderObject = new Objects::CImage (*this, *object.as<Image> ());
@@ -2002,7 +2051,7 @@ index 3e0d32d..a5099ef 100644
      } else if (object.is<Sound> ()) {
  	renderObject = new Objects::CSound (*this, *object.as<Sound> ());
      } else if (object.is<Text> ()) {
-@@ -424,6 +456,7 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
+@@ -424,6 +459,7 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
      // ensure we render over the whole framebuffer
      glViewport (0, 0, this->m_sceneFBO->getRealWidth (), this->m_sceneFBO->getRealHeight ());
  
