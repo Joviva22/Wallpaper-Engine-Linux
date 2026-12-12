@@ -103,6 +103,17 @@ THEME_PRESETS = {
 }
 DEFAULT_THEME = "obsidian"
 
+COLOR_BUCKETS = (
+    ("blue", "Azul", "#3b82f6"),
+    ("purple", "Morado", "#9b6cf3"),
+    ("red", "Rojo / Rosa", "#ef5370"),
+    ("warm", "Cálido", "#f59e0b"),
+    ("green", "Verde", "#22c55e"),
+    ("dark", "Oscuro", "#1d2230"),
+    ("light", "Claro", "#e2e8f0"),
+)
+COLOR_BUCKET_LABELS = {k: lbl for k, lbl, _ in COLOR_BUCKETS}
+
 
 def _lighten_hex(hex_color, factor=0.14):
     """Aclara un color #rrggbb para el estado hover."""
@@ -179,6 +190,92 @@ def extract_dominant_color(pixbuf_or_path, is_light_theme=False):
     lit = max(0.40, min(0.56, lit)) if is_light_theme else max(0.54, min(0.68, lit))
     nr, ng, nb = colorsys.hls_to_rgb(hue, lit, sat)
     return f"#{int(nr * 255):02x}{int(ng * 255):02x}{int(nb * 255):02x}"
+
+
+def classify_dominant_color(pixbuf_or_path):
+    """Clasifica una miniatura en uno de los 7 grupos cromáticos de COLOR_BUCKETS
+    (blue, purple, red, warm, green, dark, light) para filtrar por color dominante."""
+    pixbuf = None
+    if isinstance(pixbuf_or_path, GdkPixbuf.Pixbuf):
+        pixbuf = pixbuf_or_path
+    elif isinstance(pixbuf_or_path, str) and os.path.isfile(pixbuf_or_path):
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(pixbuf_or_path, 16, 16, False)
+        except Exception:
+            return None
+    if pixbuf is None:
+        return None
+
+    try:
+        small = pixbuf.scale_simple(16, 16, GdkPixbuf.InterpType.BILINEAR)
+        if small is None:
+            return None
+        pixels = small.get_pixels()
+        n_ch = small.get_n_channels()
+        rowstride = small.get_rowstride()
+        w, h = small.get_width(), small.get_height()
+    except Exception:
+        return None
+
+    total_lum = 0.0
+    total_sat = 0.0
+    count = 0
+    buckets = {}
+    for y in range(h):
+        row_off = y * rowstride
+        for x in range(w):
+            off = row_off + x * n_ch
+            if n_ch == 4 and pixels[off + 3] < 40:
+                continue
+            r = pixels[off] / 255.0
+            g = pixels[off + 1] / 255.0
+            b = pixels[off + 2] / 255.0
+            max_c = max(r, g, b)
+            min_c = min(r, g, b)
+            sat = (max_c - min_c) / max_c if max_c > 1e-4 else 0.0
+            lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            total_lum += lum
+            total_sat += sat
+            count += 1
+            if sat >= 0.16 and 0.07 <= lum <= 0.94:
+                key = (pixels[off] >> 5, pixels[off + 1] >> 5, pixels[off + 2] >> 5)
+                weight = 0.5 + 2.5 * sat
+                acc = buckets.get(key)
+                if acc is None:
+                    buckets[key] = [r * weight, g * weight, b * weight, weight]
+                else:
+                    acc[0] += r * weight
+                    acc[1] += g * weight
+                    acc[2] += b * weight
+                    acc[3] += weight
+
+    if count == 0:
+        return None
+    avg_lum = total_lum / count
+    avg_sat = total_sat / count
+
+    if avg_sat < 0.14 or not buckets:
+        return "light" if avg_lum >= 0.52 else "dark"
+
+    best = max(buckets.values(), key=lambda v: v[3])
+    br, bg, bb = best[0] / best[3], best[1] / best[3], best[2] / best[3]
+    hue, _lit, best_sat = colorsys.rgb_to_hls(br, bg, bb)
+
+    if avg_lum < 0.14 and best_sat < 0.45:
+        return "dark"
+    if avg_lum > 0.82 and best_sat < 0.35:
+        return "light"
+
+    deg = hue * 360.0
+    if deg < 22.0 or deg >= 320.0:
+        return "red"
+    if deg < 68.0:
+        return "warm"
+    if deg < 168.0:
+        return "green"
+    if deg < 252.0:
+        return "blue"
+    return "purple"
 
 
 def build_css(theme_name=DEFAULT_THEME, accent_hex=None):
@@ -495,6 +592,62 @@ flowboxchild:selected {{
     margin: 7px;
     box-shadow: 0 2px 8px alpha(#000000, 0.40);
 }}
+.wpe-applying-pill {{
+    background-color: alpha(#0b0c12, 0.86);
+    color: #ffffff;
+    border: 1px solid @wpe_accent;
+    border-radius: 999px;
+    padding: 3px 10px;
+    margin: 7px;
+    box-shadow: 0 2px 10px alpha(#000000, 0.48);
+}}
+.wpe-applying-pill label {{
+    color: #ffffff;
+    font-size: 7.8pt;
+    font-weight: 700;
+}}
+.wpe-overlay-title {{
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 9.4pt;
+    margin: 0 10px 8px 10px;
+    text-shadow: 0 1px 4px alpha(#000000, 0.88);
+}}
+
+button.wpe-showcase-btn {{
+    padding: 5px 9px;
+}}
+button.wpe-showcase-btn:checked {{
+    background-color: @wpe_accent;
+    color: #ffffff;
+    border-color: @wpe_accent;
+}}
+button.wpe-showcase-btn:checked label {{ color: #ffffff; }}
+
+/* Circulos de filtro por color dominante */
+button.wpe-color-dot {{
+    border-radius: 999px;
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0;
+    border: 2px solid alpha(#ffffff, 0.22);
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+}}
+button.wpe-color-dot:hover {{
+    border-color: #ffffff;
+    box-shadow: 0 0 0 2px alpha(@wpe_accent, 0.45);
+}}
+button.wpe-color-dot:checked {{
+    border: 2px solid #ffffff;
+    box-shadow: 0 0 0 2px @wpe_accent;
+}}
+button.wpe-color-dot-blue   {{ background-color: #3b82f6; }}
+button.wpe-color-dot-purple {{ background-color: #9b6cf3; }}
+button.wpe-color-dot-red    {{ background-color: #ef5370; }}
+button.wpe-color-dot-warm   {{ background-color: #f59e0b; }}
+button.wpe-color-dot-green  {{ background-color: #22c55e; }}
+button.wpe-color-dot-dark   {{ background-color: #1d2230; }}
+button.wpe-color-dot-light  {{ background-color: #e2e8f0; }}
 
 button.wpe-heart {{
     background-color: alpha(#0b0c12, 0.56);
@@ -1027,7 +1180,7 @@ class WallpaperCard(Gtk.EventBox):
 
     def __init__(self, wid, title, subtitle, pixbuf, favorite=False, badge=None,
                  assigned=False, kind=None, preview_path=None, card_size=None,
-                 assigned_label=None):
+                 assigned_label=None, showcase=False):
         super().__init__()
         self.wid = wid
         self.on_assign = None
@@ -1036,6 +1189,9 @@ class WallpaperCard(Gtk.EventBox):
         self.on_toggle_favorite = None
         self.on_context_menu = None
         self._hovered = False
+        self._showcase = bool(showcase)
+        self._applying = False
+        self._badge_text = None
         self._card_w, self._card_h = card_size or CARD_SIZE
 
         self.set_visible_window(False)
@@ -1061,6 +1217,32 @@ class WallpaperCard(Gtk.EventBox):
         self.assigned_pill.set_valign(Gtk.Align.START)
         self.assigned_pill.set_no_show_all(True)
         image_overlay.add_overlay(self.assigned_pill)
+
+        # Píldora de carga "Aplicando…" con spinner (arriba izquierda)
+        self.applying_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        self.applying_pill.get_style_context().add_class("wpe-applying-pill")
+        self.applying_pill.set_halign(Gtk.Align.START)
+        self.applying_pill.set_valign(Gtk.Align.START)
+        self._applying_spinner = Gtk.Spinner()
+        self._applying_spinner.set_size_request(13, 13)
+        self._applying_spinner.show()
+        applying_lbl = Gtk.Label(label="Aplicando…")
+        applying_lbl.show()
+        self.applying_pill.pack_start(self._applying_spinner, False, False, 0)
+        self.applying_pill.pack_start(applying_lbl, False, False, 0)
+        self.applying_pill.set_no_show_all(True)
+        image_overlay.add_overlay(self.applying_pill)
+
+        # Título superpuesto inferior (visible en modo Escaparate al hacer hover)
+        self.overlay_title_label = Gtk.Label(label=title)
+        self.overlay_title_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.overlay_title_label.set_max_width_chars(1)
+        self.overlay_title_label.set_halign(Gtk.Align.FILL)
+        self.overlay_title_label.set_xalign(0)
+        self.overlay_title_label.set_valign(Gtk.Align.END)
+        self.overlay_title_label.get_style_context().add_class("wpe-overlay-title")
+        self.overlay_title_label.set_no_show_all(True)
+        image_overlay.add_overlay(self.overlay_title_label)
 
         # Píldora de tipo (Scene/Video/Web) arriba izquierda cuando no está asignado
         self.type_label = Gtk.Label()
@@ -1149,6 +1331,7 @@ class WallpaperCard(Gtk.EventBox):
         self.title_label.set_size_request(-1, 38)
         self.title_label.set_tooltip_text(title)
         self.title_label.get_style_context().add_class("wpe-card-title")
+        self.title_label.set_no_show_all(True)
         card_box.pack_start(self.title_label, False, False, 0)
 
         self.subtitle_label = Gtk.Label(label=subtitle)
@@ -1158,17 +1341,20 @@ class WallpaperCard(Gtk.EventBox):
         self.subtitle_label.set_xalign(0)
         self.subtitle_label.get_style_context().add_class("dim-label")
         self.subtitle_label.get_style_context().add_class("wpe-card-subtitle")
+        self.subtitle_label.set_no_show_all(True)
         card_box.pack_start(self.subtitle_label, False, False, 0)
 
         self._assigned = False
         self.set_kind(kind)
         self.set_badge(badge)
         self.set_assigned(assigned, label=assigned_label)
+        self.set_showcase_mode(self._showcase)
         self._update_overlay_visibility()
 
         self.connect("enter-notify-event", self._on_enter)
         self.connect("leave-notify-event", self._on_leave)
         self.connect("button-press-event", self._on_button_press)
+        self.connect("destroy", lambda *_: self._applying_spinner.stop())
 
     def _update_overlay_visibility(self):
         self.hover_bar.set_visible(self._hovered)
@@ -1187,9 +1373,27 @@ class WallpaperCard(Gtk.EventBox):
         self.heart_btn.set_visible(show_heart)
         if show_heart and self.heart_btn.get_image():
             self.heart_btn.get_image().show()
-        self.assigned_pill.set_visible(self._assigned)
-        self.type_label.set_visible(bool(self._kind) and not self._assigned)
+        self.applying_pill.set_visible(self._applying)
+        self.assigned_pill.set_visible(self._assigned and not self._applying)
+        self.type_label.set_visible(bool(self._kind) and not self._assigned and not self._applying)
+        show_overlay_title = self._showcase and self._hovered
+        self.overlay_title_label.set_visible(show_overlay_title)
+        self.badge_label.set_visible(bool(self._badge_text) and not show_overlay_title)
         self.image.set_vignette(self._hovered)
+
+    def set_showcase_mode(self, enabled):
+        self._showcase = bool(enabled)
+        self.title_label.set_visible(not self._showcase)
+        self.subtitle_label.set_visible(not self._showcase)
+        self._update_overlay_visibility()
+
+    def set_applying(self, active):
+        self._applying = bool(active)
+        if self._applying:
+            self._applying_spinner.start()
+        else:
+            self._applying_spinner.stop()
+        self._update_overlay_visibility()
 
     def _on_enter(self, widget, event):
         if not self._hovered:
@@ -1260,6 +1464,7 @@ class WallpaperCard(Gtk.EventBox):
         ctx = self.badge_label.get_style_context()
         for cls in ("wpe-badge-bad", "wpe-badge-warn", "wpe-badge-ok"):
             ctx.remove_class(cls)
+        self._badge_text = text or None
         if text:
             low = text.lower()
             if any(k in low for k in ("fallo", "bloqueado", "error")):
@@ -1269,9 +1474,7 @@ class WallpaperCard(Gtk.EventBox):
             elif any(k in low for k in ("funciona", "ya la tienes", "ok")):
                 ctx.add_class("wpe-badge-ok")
             self.badge_label.set_text(text)
-            self.badge_label.show()
-        else:
-            self.badge_label.hide()
+        self._update_overlay_visibility()
 
     def set_assigned(self, value, label=None):
         self._assigned = bool(value)

@@ -4,6 +4,7 @@ locales con filtros combinables, y panel de detalle a la derecha con la
 informacion del wallpaper seleccionado."""
 import datetime
 import os
+import random
 import subprocess
 import threading
 
@@ -29,7 +30,7 @@ from .config import (
 from .ui import (
     icon_button, open_in_steam, apply_css, WallpaperCard, CARD_SIZE, CARD_SIZES,
     DEFAULT_CARD_SIZE_KEY, THEME_PRESETS, DEFAULT_THEME, RoundedImage, ToastOverlay,
-    extract_dominant_color,
+    extract_dominant_color, COLOR_BUCKETS, COLOR_BUCKET_LABELS, classify_dominant_color,
 )
 from .workshop_window import WorkshopBrowserWindow
 from .playlist_window import PlaylistWindow
@@ -73,6 +74,11 @@ class PickerWindow(Gtk.Window):
         self.theme_name = ui_state.get("theme") if ui_state.get("theme") in THEME_PRESETS else DEFAULT_THEME
         self.accent_mode = ui_state.get("accent_mode") if ui_state.get("accent_mode") in ("preset", "auto") else "preset"
         self.card_size_key = ui_state.get("card_size") if ui_state.get("card_size") in CARD_SIZES else DEFAULT_CARD_SIZE_KEY
+        self.showcase_mode = bool(ui_state.get("showcase_mode", False))
+        self.selected_color = None
+        self.color_buckets = {}
+        self._applying_by_monitor = {}
+        self._applying_timeouts = {}
         self.target_monitor = ui_state.get("target_monitor") if ui_state.get("target_monitor") in self.monitors else self.monitors[0]
         self.current_tab = ui_state.get("tab") if ui_state.get("tab") in TABS else "Todos"
         # Si se cerro la app estando en "Ocultos" y hay contraseña configurada, no
@@ -110,9 +116,11 @@ class PickerWindow(Gtk.Window):
         content.set_border_width(12)
         root.pack_start(content, True, True, 0)
 
-        # Fila compacta de monitores (solo visible si hay >1 monitor) + chips de filtros activos
+        # Fila compacta de monitores (solo visible si hay >1 monitor) + filtro de color + chips activos
         self.monitor_strip = self._build_monitor_row()
         content.pack_start(self.monitor_strip, False, False, 0)
+
+        content.pack_start(self._build_color_filter_bar(), False, False, 0)
 
         self.active_filters_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.active_filters_box.set_no_show_all(True)
@@ -122,8 +130,9 @@ class PickerWindow(Gtk.Window):
         self.flowbox.set_valign(Gtk.Align.START)
         self.flowbox.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
         self.flowbox.set_activate_on_single_click(False)
-        self.flowbox.set_row_spacing(12)
-        self.flowbox.set_column_spacing(12)
+        spacing = 8 if self.showcase_mode else 12
+        self.flowbox.set_row_spacing(spacing)
+        self.flowbox.set_column_spacing(spacing)
         self.flowbox.set_homogeneous(True)
         self.flowbox.set_filter_func(self._filter_func)
         self.flowbox.set_sort_func(self._sort_func)
@@ -187,9 +196,17 @@ class PickerWindow(Gtk.Window):
         self.search_entry.connect("search-changed", self.on_filters_changed)
         hb.set_custom_title(self.search_entry)
 
-        # Controles a la derecha: Reproducción, Tamaño S/M/L, Orden, Filtros
+        # Controles a la derecha: Reproducción, Escaparate, Tamaño S/M/L, Orden, Filtros, Aleatorio
         playback_btn = self._build_playback_button()
         hb.pack_end(playback_btn)
+
+        self.showcase_btn = Gtk.ToggleButton()
+        self.showcase_btn.set_image(Gtk.Image.new_from_icon_name("view-grid-symbolic", Gtk.IconSize.BUTTON))
+        self.showcase_btn.get_style_context().add_class("wpe-showcase-btn")
+        self.showcase_btn.set_tooltip_text("Modo escaparate (solo portadas; el título aparece al pasar el ratón)")
+        self.showcase_btn.set_active(self.showcase_mode)
+        self.showcase_btn.connect("toggled", self.on_showcase_toggled)
+        hb.pack_end(self.showcase_btn)
 
         zoom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         zoom_box.get_style_context().add_class("linked")
@@ -227,7 +244,35 @@ class PickerWindow(Gtk.Window):
         )
         hb.pack_end(self.filters_btn)
 
+        self.random_header_btn = Gtk.Button()
+        self.random_header_btn.set_image(
+            Gtk.Image.new_from_icon_name("media-playlist-shuffle-symbolic", Gtk.IconSize.BUTTON)
+        )
+        self.random_header_btn.set_tooltip_text("Sorpréndeme: aplicar un fondo aleatorio de la vista actual")
+        self.random_header_btn.connect("clicked", self.on_random_clicked)
+        hb.pack_end(self.random_header_btn)
+
         return hb
+
+    def _build_color_filter_bar(self):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        lbl = Gtk.Label(label="COLOR", xalign=0)
+        lbl.get_style_context().add_class("wpe-detail-section-title")
+        row.pack_start(lbl, False, False, 2)
+
+        self.color_buttons = {}
+        self._suppress_color_toggle = False
+        for key, name, _hex in COLOR_BUCKETS:
+            btn = Gtk.ToggleButton()
+            btn.set_tooltip_text(f"Filtrar por tono {name.lower()}")
+            ctx = btn.get_style_context()
+            ctx.add_class("wpe-color-dot")
+            ctx.add_class(f"wpe-color-dot-{key}")
+            btn.connect("toggled", self.on_color_filter_toggled, key)
+            row.pack_start(btn, False, False, 0)
+            self.color_buttons[key] = btn
+
+        return row
 
     def _build_playback_button(self):
         playback_btn = Gtk.MenuButton()
@@ -359,6 +404,11 @@ class PickerWindow(Gtk.Window):
         workshop_btn = make_nav_button("network-workgroup-symbolic", "Workshop")
         workshop_btn.connect("clicked", self.on_open_workshop_browser)
         sidebar.pack_start(workshop_btn, False, False, 0)
+
+        random_nav_btn = make_nav_button("media-playlist-shuffle-symbolic", "Sorpréndeme")
+        random_nav_btn.set_tooltip_text("Aplica un fondo al azar respetando los filtros actuales")
+        random_nav_btn.connect("clicked", self.on_random_clicked)
+        sidebar.pack_start(random_nav_btn, False, False, 0)
 
         rot_nav_btn = make_nav_button("media-playlist-repeat-symbolic", "Rotación")
         rot_nav_btn.connect("clicked", self.on_open_playlist_window)
@@ -649,10 +699,49 @@ class PickerWindow(Gtk.Window):
         if self.accent_mode == "auto":
             self._apply_current_theme()
 
+        threading.Thread(target=self._compute_colors_thread, args=(list(self.all_items),), daemon=True).start()
+
         if pending_thumb_ids:
             threading.Thread(target=self._generate_thumbs_thread, args=(pending_thumb_ids,), daemon=True).start()
 
         return False
+
+    def _compute_colors_thread(self, items):
+        computed = {}
+        for item in items:
+            wid = item["id"]
+            if wid in self.color_buckets:
+                continue
+            src = item.get("pixbuf")
+            if src is None or src is self.placeholder_pixbuf:
+                src = item.get("thumb") or item.get("preview_path")
+            bucket = classify_dominant_color(src)
+            if bucket:
+                computed[wid] = bucket
+        if computed:
+            GLib.idle_add(self._merge_color_buckets, computed)
+
+    def _merge_color_buckets(self, computed):
+        self.color_buckets.update(computed)
+        if self.selected_color:
+            self.flowbox.invalidate_filter()
+            self._refresh_filter_state()
+        return False
+
+    def _color_for(self, wid):
+        bucket = self.color_buckets.get(wid)
+        if bucket is not None:
+            return bucket
+        item = self.items_by_id.get(wid)
+        if not item:
+            return None
+        src = item.get("pixbuf")
+        if src is None or src is self.placeholder_pixbuf:
+            src = item.get("thumb") or item.get("preview_path")
+        bucket = classify_dominant_color(src)
+        if bucket:
+            self.color_buckets[wid] = bucket
+        return bucket
 
     def _generate_thumbs_thread(self, ids):
         for wid in ids:
@@ -673,6 +762,9 @@ class PickerWindow(Gtk.Window):
             return False
         item["thumb"] = thumb_path
         item["pixbuf"] = pixbuf
+        bucket = classify_dominant_color(pixbuf)
+        if bucket:
+            self.color_buckets[wid] = bucket
         card = self.cards.get(wid)
         if card:
             card.set_pixbuf(pixbuf)
@@ -734,7 +826,10 @@ class PickerWindow(Gtk.Window):
             preview_path=item.get("preview_path"),
             card_size=CARD_SIZES.get(self.card_size_key, CARD_SIZE),
             assigned_label=f"En {self.target_monitor}",
+            showcase=self.showcase_mode,
         )
+        if wid == self._applying_by_monitor.get(self.target_monitor):
+            card.set_applying(True)
         card.on_assign = self.assign_and_apply
         card.on_preview = self.show_preview
         card.on_live_preview = self.start_live_preview
@@ -744,9 +839,31 @@ class PickerWindow(Gtk.Window):
 
     def _refresh_assigned_badges(self):
         current = self.assignments.get(self.target_monitor)
+        applying = self._applying_by_monitor.get(self.target_monitor)
         label = f"En {self.target_monitor}"
         for wid, card in self.cards.items():
             card.set_assigned(wid == current, label=label)
+            card.set_applying(wid == applying)
+
+    def _set_applying(self, monitor, wid):
+        prev_wid = self._applying_by_monitor.pop(monitor, None)
+        if prev_wid and prev_wid in self.cards:
+            self.cards[prev_wid].set_applying(False)
+        old_timer = self._applying_timeouts.pop(monitor, None)
+        if old_timer is not None:
+            try:
+                GLib.source_remove(old_timer)
+            except Exception:
+                pass
+        if wid:
+            self._applying_by_monitor[monitor] = wid
+            if monitor == self.target_monitor and wid in self.cards:
+                self.cards[wid].set_applying(True)
+            self._applying_timeouts[monitor] = GLib.timeout_add_seconds(
+                12, lambda m=monitor, w=wid: (
+                    self._set_applying(m, None) if self._applying_by_monitor.get(m) == w else None, False
+                )[1]
+            )
 
     # -- Tema, toasts, contadores y filtros activos ---------------------------
 
@@ -787,6 +904,65 @@ class PickerWindow(Gtk.Window):
             card.set_card_size(w, h)
         self.save_current_ui_state()
 
+    def on_showcase_toggled(self, btn):
+        self.showcase_mode = bool(btn.get_active())
+        spacing = 8 if self.showcase_mode else 12
+        self.flowbox.set_row_spacing(spacing)
+        self.flowbox.set_column_spacing(spacing)
+        for card in self.cards.values():
+            card.set_showcase_mode(self.showcase_mode)
+        self.save_current_ui_state()
+        self._toast(
+            "Modo escaparate activado (solo portadas)" if self.showcase_mode else "Vista clásica con títulos",
+            "view-grid-symbolic",
+            duration_ms=1800,
+        )
+
+    def on_color_filter_toggled(self, btn, color_key):
+        if self._suppress_color_toggle:
+            return
+        self._suppress_color_toggle = True
+        try:
+            if btn.get_active():
+                self.selected_color = color_key
+                for k, other in self.color_buttons.items():
+                    if k != color_key and other.get_active():
+                        other.set_active(False)
+            elif self.selected_color == color_key:
+                self.selected_color = None
+        finally:
+            self._suppress_color_toggle = False
+        self.flowbox.invalidate_filter()
+        self._refresh_filter_state()
+
+    def _clear_color_filter(self):
+        if self.selected_color is None:
+            return
+        self._suppress_color_toggle = True
+        try:
+            for btn in self.color_buttons.values():
+                if btn.get_active():
+                    btn.set_active(False)
+            self.selected_color = None
+        finally:
+            self._suppress_color_toggle = False
+        self.flowbox.invalidate_filter()
+        self._refresh_filter_state()
+
+    def on_random_clicked(self, *_args):
+        candidates = [
+            it for it in self.all_items
+            if self._item_matches_current_filters(it) and it["id"] not in self.known_bad
+        ]
+        if not candidates:
+            self._toast("No hay fondos disponibles en la vista actual", "dialog-warning-symbolic")
+            return
+        current = self.assignments.get(self.target_monitor)
+        pool = [it for it in candidates if it["id"] != current] if len(candidates) > 1 else candidates
+        chosen = random.choice(pool)
+        self.assign_and_apply(chosen["id"])
+        self._toast(f"Sorpréndeme ({self.target_monitor}): {chosen['title']}", "media-playlist-shuffle-symbolic")
+
     def _update_sidebar_counts(self):
         total_visible = sum(1 for it in self.all_items if it["id"] not in self.hidden_ids)
         favs = sum(1 for it in self.all_items if it["id"] in self.favorite_ids and it["id"] not in self.hidden_ids)
@@ -811,7 +987,7 @@ class PickerWindow(Gtk.Window):
                 lbl.set_visible(val > 0 or key == "Todos")
 
     def _has_active_filters(self):
-        if self.search_entry.get_text().strip():
+        if self.search_entry.get_text().strip() or self.selected_color:
             return True
         if self.filters_btn.get_selected_tags() or self.filters_btn.get_selected_types():
             return True
@@ -828,6 +1004,9 @@ class PickerWindow(Gtk.Window):
         query = self.search_entry.get_text().strip()
         if query:
             chips.append((f'«{query}» ×', lambda *_: self.search_entry.set_text("")))
+        if self.selected_color:
+            cname = COLOR_BUCKET_LABELS.get(self.selected_color, self.selected_color)
+            chips.append((f"● {cname} ×", lambda *_: self._clear_color_filter()))
         for tag in self.filters_btn.get_selected_tags():
             chips.append((f"#{tag} ×", lambda _b, t=tag: self.filters_btn.set_tag_active(t, False)))
         for kind in self.filters_btn.get_selected_types():
@@ -858,12 +1037,15 @@ class PickerWindow(Gtk.Window):
 
     def _clear_all_filters(self):
         self.search_entry.set_text("")
+        self._clear_color_filter()
         self.filters_btn.clear_all(default_ratings=("Everyone",))
         self._refresh_filter_state()
 
     def _item_matches_current_filters(self, item):
         wid = item["id"]
         if not self._passes_tab_filter(wid):
+            return False
+        if self.selected_color and self._color_for(wid) != self.selected_color:
             return False
         query = self.search_entry.get_text().strip().lower()
         if query and query not in item["title"].lower():
@@ -945,30 +1127,10 @@ class PickerWindow(Gtk.Window):
 
     def _filter_func(self, flowboxchild):
         card = flowboxchild.get_child()
-        wid = card.wid
-        item = self.items_by_id.get(wid)
+        item = self.items_by_id.get(card.wid)
         if not item:
             return False
-        if not self._passes_tab_filter(wid):
-            return False
-
-        query = self.search_entry.get_text().strip().lower()
-        if query and query not in item["title"].lower():
-            return False
-
-        selected_tags = self.filters_btn.get_selected_tags()
-        if selected_tags and not all(t in item["tags"] for t in selected_tags):
-            return False
-
-        selected_ratings = self.filters_btn.get_selected_ratings()
-        if selected_ratings and item["rating"] not in selected_ratings:
-            return False
-
-        selected_types = self.filters_btn.get_selected_types()
-        if selected_types and item["type"] not in selected_types:
-            return False
-
-        return True
+        return self._item_matches_current_filters(item)
 
     def _sort_func(self, child_a, child_b):
         wid_a, wid_b = child_a.get_child().wid, child_b.get_child().wid
@@ -1288,6 +1450,7 @@ class PickerWindow(Gtk.Window):
             playlists[monitor]["enabled"] = False
             save_playlists(playlists)
 
+        self._set_applying(monitor, wid)
         subprocess.Popen([APPLY_SCRIPT, f"{monitor}={wid}"])
         title = self.items_by_id.get(wid, {}).get("title", wid)
         self.status_label.set_text(f"Aplicando en {monitor}: {title}")
@@ -1317,6 +1480,7 @@ class PickerWindow(Gtk.Window):
                 continue
             self._apply_seen[monitor] = token
             wid = state.get("id")
+            self._set_applying(monitor, None)
             self.assignments = load_current_assignments(self.monitors)
             self.update_monitor_label(monitor)
             self._refresh_assigned_badges()
@@ -1971,10 +2135,17 @@ class PickerWindow(Gtk.Window):
             "theme": self.theme_name,
             "accent_mode": self.accent_mode,
             "card_size": self.card_size_key,
+            "showcase_mode": self.showcase_mode,
         })
 
     def on_destroy(self, widget):
         self.live_preview.stop()
+        for tid in list(self._applying_timeouts.values()):
+            try:
+                GLib.source_remove(tid)
+            except Exception:
+                pass
+        self._applying_timeouts.clear()
         GLib.source_remove(self._apply_poll)
         GLib.source_remove(self._monitor_poll)
         self.save_current_ui_state()

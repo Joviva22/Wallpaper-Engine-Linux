@@ -58,6 +58,21 @@ class ThemeAndColorTests(unittest.TestCase):
         self.assertIsNone(ui.extract_dominant_color(None))
         self.assertIsNone(ui.extract_dominant_color("/nonexistent/image.png"))
 
+    def test_classify_dominant_color_buckets(self):
+        cases = [
+            (0x2060e8ff, "blue"),
+            (0x9b4de8ff, "purple"),
+            (0xe83050ff, "red"),
+            (0xf0a820ff, "warm"),
+            (0x28b858ff, "green"),
+            (0x12141aff, "dark"),
+            (0xeceef2ff, "light"),
+        ]
+        for rgba, expected in cases:
+            pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 24, 24)
+            pb.fill(rgba)
+            self.assertEqual(ui.classify_dominant_color(pb), expected, hex(rgba))
+
 
 @unittest.skipUnless(HAS_DISPLAY, "sin pantalla")
 class WidgetsAestheticTests(unittest.TestCase):
@@ -104,6 +119,21 @@ class WidgetsAestheticTests(unittest.TestCase):
         # Cambio de tamaño S/M/L
         card.set_card_size(*ui.CARD_SIZES["L"])
         self.assertEqual(card.image.get_size_request(), ui.CARD_SIZES["L"])
+
+        # Modo escaparate oculta título/subtítulo debajo de la imagen
+        card.set_showcase_mode(True)
+        self.assertFalse(card.title_label.get_visible())
+        self.assertFalse(card.subtitle_label.get_visible())
+        card.set_showcase_mode(False)
+        self.assertTrue(card.title_label.get_visible())
+
+        # Estado "Aplicando..." sustituye la píldora de asignado
+        card.set_applying(True)
+        self.assertTrue(card.applying_pill.get_visible())
+        self.assertFalse(card.assigned_pill.get_visible())
+        card.set_applying(False)
+        self.assertFalse(card.applying_pill.get_visible())
+        self.assertTrue(card.assigned_pill.get_visible())
         card.destroy()
 
     def test_toast_overlay_shows_and_cleans_up(self):
@@ -166,12 +196,35 @@ class WidgetsAestheticTests(unittest.TestCase):
             self.assertEqual(len(tag_children), 2)
             self.assertIsInstance(tag_children[0].get_child(), Gtk.Button)
 
-            # Cambio de tema en vivo + zoom
+            # Cambio de tema en vivo + zoom + modo escaparate + filtro color + aleatorio
             win._set_theme("catppuccin", accent_mode="auto", notify=False)
             self.assertEqual(win.theme_name, "catppuccin")
             self.assertEqual(win.accent_mode, "auto")
             win.zoom_buttons["L"].set_active(True)
             self.assertEqual(win.card_size_key, "L")
+
+            win.showcase_btn.set_active(True)
+            self.assertTrue(win.showcase_mode)
+            self.assertFalse(win.cards["999"].title_label.get_visible())
+
+            # Filtro por color dominante (item 999 es azul 0x5090d0)
+            win.color_buttons["red"].set_active(True)
+            self.assertEqual(win.grid_stack.get_visible_child_name(), "empty")
+            win.color_buttons["blue"].set_active(True)
+            self.assertEqual(win.grid_stack.get_visible_child_name(), "grid")
+            win._clear_all_filters()
+            self.assertIsNone(win.selected_color)
+
+            # Indicador "Aplicando..." en tarjeta + Sorpréndeme respetando filtros
+            win._set_applying(win.target_monitor, "999")
+            self.assertTrue(win.cards["999"].applying_pill.get_visible())
+            win._set_applying(win.target_monitor, None)
+            self.assertFalse(win.cards["999"].applying_pill.get_visible())
+
+            applied = []
+            win.assign_and_apply = lambda wid, monitor=None: applied.append(wid)
+            win.on_random_clicked()
+            self.assertEqual(applied, ["999"])
         finally:
             win.destroy()
 
