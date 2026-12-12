@@ -2,6 +2,8 @@
 y descarga de items con steamcmd."""
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -13,7 +15,10 @@ import urllib.error
 from PIL import Image
 
 from .classify import KNOWN_TAGS as CLASSIFY_KNOWN_TAGS
-from .config import STEAM_LIB, WORKSHOP_DIR, THUMB_SIZE, compose_thumb, WORKSHOP_THUMB_CACHE, APPID, STEAM_API_QUERYFILES
+from .config import (
+    CONFIG, save_config, STEAM_LIB, WORKSHOP_DIR, THUMB_SIZE, compose_thumb,
+    WORKSHOP_THUMB_CACHE, APPID, STEAM_API_QUERYFILES,
+)
 
 class SteamApiError(Exception):
     pass
@@ -175,39 +180,188 @@ def format_size(num_bytes):
     return f"{mb:.1f} MB"
 
 
-def download_workshop_item(wid, log_callback, max_attempts=3):
+_DOWNLOADED_TO_RE = re.compile(r'Success\.\s+Downloaded item\s+\d+\s+to\s+"([^"]+)"')
+_AUTH_ERROR_MARKERS = (
+    "cached credentials not found",
+    "invalid password",
+    "account logon denied",
+    "two-factor",
+    "steam guard",
+    "failed (invalid login)",
+    "failed (access denied)",
+    "access denied",
+    "rate limit exceeded",
+    "password:",
+)
+_TERMINAL_CMD_TEMPLATES = (
+    ("konsole", lambda cmd: ["konsole", "-e", "bash", "-lc", cmd]),
+    ("kitty", lambda cmd: ["kitty", "bash", "-lc", cmd]),
+    ("alacritty", lambda cmd: ["alacritty", "-e", "bash", "-lc", cmd]),
+    ("ghostty", lambda cmd: ["ghostty", "-e", "bash", "-lc", cmd]),
+    ("wezterm", lambda cmd: ["wezterm", "start", "--", "bash", "-lc", cmd]),
+    ("foot", lambda cmd: ["foot", "bash", "-lc", cmd]),
+    ("gnome-terminal", lambda cmd: ["gnome-terminal", "--", "bash", "-lc", cmd]),
+    ("xfce4-terminal", lambda cmd: ["xfce4-terminal", "-x", "bash", "-lc", cmd]),
+    ("xterm", lambda cmd: ["xterm", "-e", "bash", "-lc", cmd]),
+)
+
+
+def get_steam_username():
+    val = CONFIG.get("steam_username")
+    return val.strip() if isinstance(val, str) and val.strip() else ""
+
+
+def set_steam_username(username):
+    clean = (username or "").strip()
+    if clean:
+        CONFIG["steam_username"] = clean
+    else:
+        CONFIG.pop("steam_username", None)
+    save_config(CONFIG)
+    return clean
+
+
+def launch_steamcmd_login_terminal(username):
+    """Abre un terminal interactivo ejecutando `steamcmd +login <usuario> +quit`
+    para que Valve guarde el token oficial en la cache de Steam (esta app nunca
+    pide ni guarda contraseñas). Devuelve (ok, detalle)."""
+    clean = (username or "").strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        return False, "Introduce un nombre de usuario de Steam válido (sin espacios)."
     if not shutil.which("steamcmd"):
-        log_callback("steamcmd no esta instalado. Instalalo (ver README) e intenta de nuevo.\n")
-        return False
+        return False, "steamcmd no está instalado en el sistema."
+
+    quoted_user = shlex.quote(clean)
+    shell_cmd = (
+        f"echo '=== Inicio de sesión oficial en SteamCMD ({clean}) ==='; "
+        "echo 'Introduce tu contraseña y aprueba Steam Guard si te lo pide.'; "
+        "echo 'Elegir Fondo nunca lee ni guarda tu contraseña.'; echo ''; "
+        f"steamcmd +login {quoted_user} +quit; "
+        "echo ''; read -rp 'Pulsa Enter para cerrar esta ventana...'"
+    )
+    for binary, builder in _TERMINAL_CMD_TEMPLATES:
+        if shutil.which(binary):
+            try:
+                subprocess.Popen(builder(shell_cmd))
+                return True, f"Terminal abierto ({binary}). Completa el inicio de sesión de Steam."
+            except Exception as e:
+                return False, f"No se pudo abrir {binary}: {e}"
+    return False, f"No se encontró un emulador de terminal. Ejecuta manualmente: steamcmd +login {clean} +quit"
+
+
+def _relocate_downloaded_item(wid, reported_path):
+    """Si steamcmd descargó el item en otra ruta (p.ej. ~/.local/share/Steam)
+    en vez de WORKSHOP_DIR, lo mueve limpiamente a WORKSHOP_DIR/<wid>."""
+    target = os.path.join(WORKSHOP_DIR, wid)
+    if os.path.isfile(os.path.join(target, "project.json")):
+        return True
+    candidates = []
+    if reported_path:
+        candidates.append(reported_path)
+    candidates.append(os.path.expanduser(f"~/.local/share/Steam/steamapps/workshop/content/{APPID}/{wid}"))
+    for src in candidates:
+        if not src or os.path.abspath(src) == os.path.abspath(target):
+            continue
+        if os.path.isfile(os.path.join(src, "project.json")):
+            os.makedirs(WORKSHOP_DIR, exist_ok=True)
+            if os.path.isdir(target):
+                shutil.rmtree(target, ignore_errors=True)
+            shutil.move(src, target)
+            return True
+    return False
+
+
+def download_workshop_item_detailed(wid, log_callback, max_attempts=3, username=None):
+    """Descarga un item del Workshop vía steamcmd. Devuelve (ok, code, message):
+    code ∈ {'ok', 'missing_steamcmd', 'invalid_id', 'anonymous_blocked', 'login_required', 'failed'}."""
+    if not str(wid).isdigit():
+        msg = f"ID de Workshop inválido: {wid}"
+        log_callback(msg + "\n")
+        return False, "invalid_id", msg
+    if not shutil.which("steamcmd"):
+        msg = "steamcmd no está instalado. Instálalo o usa 'Abrir en Steam'."
+        log_callback(msg + "\n")
+        return False, "missing_steamcmd", msg
+
+    login_user = (username if username is not None else get_steam_username()).strip() or "anonymous"
+    is_anonymous = login_user.lower() == "anonymous"
     cmd = [
         "steamcmd",
         "+force_install_dir", STEAM_LIB,
-        "+login", "anonymous",
-        "+workshop_download_item", APPID, wid,
+        "+login", login_user,
+        "+workshop_download_item", APPID, str(wid),
         "+quit",
     ]
-    for attempt in range(1, max_attempts + 1):
+
+    attempts = 1 if is_anonymous else max_attempts
+    last_error = ""
+    for attempt in range(1, attempts + 1):
         if attempt > 1:
-            log_callback(f"\nReintentando descarga ({attempt}/{max_attempts}), fallo transitorio comun de steamcmd...\n")
+            log_callback(f"\nReintentando descarga ({attempt}/{attempts})...\n")
         log_callback(f"Ejecutando: {' '.join(cmd)}\n")
         success = False
         failed = False
+        auth_error = False
+        reported_path = None
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+            )
             for line in proc.stdout:
                 log_callback(line)
-                if "Success. Downloaded item" in line:
+                m = _DOWNLOADED_TO_RE.search(line)
+                if m:
                     success = True
-                if line.strip().startswith("ERROR!"):
+                    reported_path = m.group(1)
+                elif "Success. Downloaded item" in line:
+                    success = True
+                stripped = line.strip()
+                low = stripped.lower()
+                if stripped.startswith("ERROR!"):
                     failed = True
+                    last_error = stripped
+                if any(marker in low for marker in _AUTH_ERROR_MARKERS):
+                    auth_error = True
+                    last_error = stripped
             proc.wait()
         except Exception as e:
-            log_callback(f"Error al ejecutar steamcmd: {e}\n")
-            return False
+            msg = f"Error al ejecutar steamcmd: {e}"
+            log_callback(msg + "\n")
+            return False, "failed", msg
 
         if success and not failed:
-            return True
-        if attempt < max_attempts:
+            _relocate_downloaded_item(str(wid), reported_path)
+            return True, "ok", "Descarga completada"
+
+        if is_anonymous:
+            msg = (
+                "Valve bloquea las descargas anónimas del Workshop de Wallpaper Engine "
+                "(Access Denied). Configura tu usuario de Steam o usa 'Abrir en Steam'."
+            )
+            log_callback(f"\n⚠ {msg}\n")
+            return False, "anonymous_blocked", msg
+
+        if auth_error:
+            msg = (
+                f"La sesión guardada de steamcmd para '{login_user}' requiere iniciar sesión "
+                f"de nuevo ({last_error or 'autenticación requerida'})."
+            )
+            log_callback(f"\n⚠ {msg}\n")
+            return False, "login_required", msg
+
+        if attempt < attempts:
             time.sleep(3)
 
-    return False
+    return False, "failed", last_error or "steamcmd no confirmó la descarga (revisa el registro)"
+
+
+def download_workshop_item(wid, log_callback, max_attempts=3, username=None):
+    ok, _code, _msg = download_workshop_item_detailed(
+        wid, log_callback, max_attempts=max_attempts, username=username
+    )
+    return ok

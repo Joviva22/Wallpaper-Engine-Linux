@@ -12,9 +12,10 @@ from gi.repository import Gtk, GdkPixbuf, GLib, Gdk
 
 from .config import CONFIG, save_config, THUMB_SIZE, WORKSHOP_THUMB_CACHE, load_known_bad, load_favorite_ids, save_favorite_ids
 from .steam_api import (
-    SteamApiError, steam_api_search_multi, download_workshop_thumb, download_workshop_item,
-    verify_workshop_download, format_size, KNOWN_TAGS, RATING_TAGS, POPULARITY_OPTIONS,
-    is_already_downloaded,
+    SteamApiError, steam_api_search_multi, download_workshop_thumb,
+    download_workshop_item_detailed, verify_workshop_download, format_size,
+    KNOWN_TAGS, RATING_TAGS, POPULARITY_OPTIONS, is_already_downloaded,
+    get_steam_username, set_steam_username, launch_steamcmd_login_terminal,
 )
 from .ui import (
     icon_button, open_in_steam, open_workshop_browse, CheckListButton, WallpaperCard,
@@ -43,6 +44,7 @@ class WorkshopBrowserWindow(Gtk.Window):
         self.page_cache = {}
         self.prefetching = set()
         self._search_generation = 0
+        self._watch_timers = {}
         self.connect("destroy", self._cancel_searches)
         self._selected_wid = None
         self.card_size_key = DEFAULT_CARD_SIZE_KEY
@@ -141,7 +143,21 @@ class WorkshopBrowserWindow(Gtk.Window):
             self.popularity_radios[option] = rb
 
         sidebar.pack_start(Gtk.Box(), True, True, 0)
+
+        sidebar.pack_start(Gtk.Separator(), False, False, 6)
+        self.account_btn = icon_button("Cuenta Steam", "avatar-default-symbolic")
+        self.account_btn.set_tooltip_text(
+            "Configura tu usuario de Steam para descargar fondos en 1 clic con steamcmd"
+        )
+        self.account_btn.connect("clicked", lambda *_: self._open_steam_account_dialog())
+        sidebar.pack_start(self.account_btn, False, False, 0)
+        self._update_account_btn_label()
         return sidebar
+
+    def _update_account_btn_label(self):
+        user = get_steam_username()
+        if hasattr(self, "account_btn"):
+            self.account_btn.set_label(f"Steam: {user}" if user else "Configurar cuenta Steam")
 
     def _build_headerbar(self):
         hb = Gtk.HeaderBar()
@@ -442,6 +458,14 @@ class WorkshopBrowserWindow(Gtk.Window):
 
     def _cancel_searches(self, *_args):
         self._search_generation += 1
+        timers = getattr(self, "_watch_timers", None)
+        if timers:
+            for tid in list(timers.values()):
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+            timers.clear()
 
     def _search_error(self, generation, page, message):
         if generation == self._search_generation and page == self.current_page:
@@ -687,7 +711,76 @@ class WorkshopBrowserWindow(Gtk.Window):
         else:
             menu.popup_at_widget(card.menu_btn, Gdk.Gravity.SOUTH_EAST, Gdk.Gravity.NORTH_EAST, None)
 
-    # -- Descarga -----------------------------------------------------------------
+    # -- Descarga y cuenta Steam -------------------------------------------------
+
+    def _open_steam_account_dialog(self, pending_wid=None):
+        dialog = Gtk.Dialog(title="Cuenta de Steam para descargas directas", transient_for=self, modal=True)
+        dialog.set_default_size(450, -1)
+        box = dialog.get_content_area()
+        box.set_border_width(14)
+        box.set_spacing(10)
+
+        intro = Gtk.Label(xalign=0)
+        intro.set_line_wrap(True)
+        intro.set_markup(
+            "<b>¿Por qué hace falta?</b>\n"
+            "Valve bloquea las descargas anónimas (<i>Access Denied</i>) para Wallpaper Engine. "
+            "Si inicias sesión <b>una sola vez</b> en el <tt>steamcmd</tt> oficial con tu cuenta "
+            "de Steam, Valve guarda tu token oficial y podrás descargar fondos en 1 clic desde aquí.\n\n"
+            "Esta app <b>nunca pide ni guarda tu contraseña</b>: el inicio de sesión se hace "
+            "directamente en una ventana de terminal con <tt>steamcmd</tt>."
+        )
+        box.pack_start(intro, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.pack_start(Gtk.Label(label="Usuario de Steam:", xalign=0), False, False, 0)
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("tu_usuario_de_steam")
+        entry.set_text(get_steam_username())
+        row.pack_start(entry, True, True, 0)
+        box.pack_start(row, False, False, 0)
+
+        note = Gtk.Label(xalign=0)
+        note.set_line_wrap(True)
+        note.get_style_context().add_class("dim-label")
+        box.pack_start(note, False, False, 0)
+
+        def on_launch_login(*_args):
+            user = entry.get_text().strip()
+            if not user:
+                note.set_text("Escribe tu nombre de usuario de Steam primero.")
+                return
+            set_steam_username(user)
+            self._update_account_btn_label()
+            ok, msg = launch_steamcmd_login_terminal(user)
+            note.set_text(msg)
+            if ok:
+                self.toast_overlay.show_toast("Completa el login en el terminal y ya podrás descargar", "avatar-default-symbolic")
+
+        login_btn = icon_button("Iniciar sesión en terminal (steamcmd)", "utilities-terminal-symbolic")
+        login_btn.get_style_context().add_class("suggested-action")
+        login_btn.connect("clicked", on_launch_login)
+        box.pack_start(login_btn, False, False, 0)
+
+        dialog.add_button("Quitar cuenta", Gtk.ResponseType.REJECT)
+        dialog.add_button("Guardar usuario", Gtk.ResponseType.OK)
+        dialog.add_button("Cerrar", Gtk.ResponseType.CLOSE)
+        dialog.show_all()
+        resp = dialog.run()
+        entered = entry.get_text().strip()
+        dialog.destroy()
+
+        if resp == Gtk.ResponseType.REJECT:
+            set_steam_username("")
+            self._update_account_btn_label()
+            self.toast_overlay.show_toast("Cuenta de steamcmd desconectada", "dialog-information-symbolic")
+        elif resp == Gtk.ResponseType.OK:
+            set_steam_username(entered)
+            self._update_account_btn_label()
+            if entered:
+                self.toast_overlay.show_toast(f"Usuario guardado: {entered}", "emblem-ok-symbolic")
+                if pending_wid:
+                    self.start_download(pending_wid, force_direct=True)
 
     def _on_detail_open_steam(self, button):
         if self._selected_wid:
@@ -695,59 +788,149 @@ class WorkshopBrowserWindow(Gtk.Window):
 
     def _open_in_steam(self, wid):
         open_in_steam(wid)
-        self.status_label.set_text(f"Abriendo '{self.title_by_id.get(wid, wid)}' en Steam...")
+        title = self.title_by_id.get(wid, wid)
+        self.status_label.set_text(
+            f"Abierto '{title}' en Steam. Al suscribirte se detectará y añadirá automáticamente."
+        )
+        self.toast_overlay.show_toast(
+            f"Suscríbelo en Steam: lo detectaremos automáticamente",
+            "applications-internet",
+            duration_ms=3400,
+        )
+        self._watch_steam_download(wid)
+
+    def _watch_steam_download(self, wid, timeout_seconds=180):
+        """Vigila si Steam Desktop termina de descargar el item tras suscribirse,
+        y en cuanto aparece lo repara automáticamente y actualiza la biblioteca."""
+        if wid in self._watch_timers or is_already_downloaded(wid):
+            return
+        card = self.cards.get(wid)
+        if card:
+            card.set_applying(True)
+        remaining = [timeout_seconds // 2]
+
+        def poll():
+            if is_already_downloaded(wid):
+                self._watch_timers.pop(wid, None)
+                threading.Thread(target=self._finish_external_download, args=(wid,), daemon=True).start()
+                return False
+            remaining[0] -= 1
+            if remaining[0] <= 0:
+                self._watch_timers.pop(wid, None)
+                c = self.cards.get(wid)
+                if c:
+                    c.set_applying(False)
+                return False
+            return True
+
+        self._watch_timers[wid] = GLib.timeout_add_seconds(2, poll)
+
+    def _finish_external_download(self, wid):
+        repaired, repair_msg = attempt_repair(wid)
+        GLib.idle_add(self._on_external_download_ready, wid, repaired, repair_msg)
+
+    def _on_external_download_ready(self, wid, repaired, repair_msg):
+        title = self.title_by_id.get(wid, wid)
+        card = self.cards.get(wid)
+        if card:
+            card.set_applying(False)
+            card.set_badge("Ya la tienes")
+        if wid == self._selected_wid:
+            self.detail_download_btn.set_sensitive(False)
+        msg = f"Descargado desde Steam: {title}"
+        if repaired:
+            self.append_log(f"--- Reparación automática ({title}): {repair_msg} ---\n")
+        self.status_label.set_text(msg)
+        self.toast_overlay.show_toast(msg, "emblem-ok-symbolic", duration_ms=3500)
+        if self.on_downloaded:
+            self.on_downloaded()
+        return False
 
     def _on_detail_download(self, button):
         if self._selected_wid:
             self.start_download(self._selected_wid)
 
-    def start_download(self, wid):
+    def start_download(self, wid, force_direct=False):
         title = self.title_by_id.get(wid, wid)
+        if not force_direct and not get_steam_username():
+            self._prompt_download_method(wid, title)
+            return
+
         size_text = format_size(self.filesize_by_id.get(wid))
         self.status_label.set_text(f"Descargando {title} ({size_text})...")
         self.append_log(f"\n--- Descargando {title} [{wid}] - {size_text} ---\n")
+        card = self.cards.get(wid)
+        if card:
+            card.set_applying(True)
         threading.Thread(target=self._download_thread, args=(wid,), daemon=True).start()
 
+    def _prompt_download_method(self, wid, title):
+        dialog = Gtk.MessageDialog(
+            transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
+            text=f"Cómo descargar «{title}»",
+        )
+        dialog.format_secondary_text(
+            "Valve bloquea las descargas anónimas del Workshop de Wallpaper Engine.\n\n"
+            "• Abrir en Steam (recomendado ahora): abre el fondo en tu cliente Steam y, en cuanto "
+            "pulses «Suscribirse», Elegir Fondo lo detecta, lo repara si hace falta y lo añade solo.\n"
+            "• Configurar cuenta Steam: inicia sesión 1 vez en steamcmd para descargar en 1 clic sin salir de aquí."
+        )
+        RESP_STEAM = 1
+        RESP_CONFIG = 2
+        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Configurar cuenta Steam…", RESP_CONFIG)
+        steam_btn = dialog.add_button("Abrir en Steam (auto-detectar)", RESP_STEAM)
+        steam_btn.get_style_context().add_class("suggested-action")
+        resp = dialog.run()
+        dialog.destroy()
+        if resp == RESP_STEAM:
+            self._open_in_steam(wid)
+        elif resp == RESP_CONFIG:
+            self._open_steam_account_dialog(pending_wid=wid)
+
     def _download_thread(self, wid):
-        ok = download_workshop_item(wid, lambda line: GLib.idle_add(self.append_log, line))
+        ok, code, err_msg = download_workshop_item_detailed(
+            wid, lambda line: GLib.idle_add(self.append_log, line)
+        )
 
         # Reparacion automatica: si el wallpaper recien descargado tiene alguna de las
         # incompatibilidades conocidas del formato .pkg (ver wpelib/repair.py), se corrige
-        # aqui mismo antes de que el usuario llegue a probarlo, sin necesidad de esperar a
-        # que crashee primero. Se hace en este hilo (no en el de la interfaz) porque parsear
-        # un scene.pkg grande puede tardar y no debe congelar la ventana.
+        # aqui mismo antes de que el usuario llegue a probarlo.
         repaired, repair_msg = False, None
         if ok:
             repaired, repair_msg = attempt_repair(wid)
             if repaired:
                 GLib.idle_add(self.append_log, f"--- Reparacion automatica: {repair_msg} ---\n")
 
-        GLib.idle_add(self._download_done, wid, ok, repaired, repair_msg)
+        GLib.idle_add(self._download_done, wid, ok, code, err_msg, repaired, repair_msg)
 
-    def _download_done(self, wid, steamcmd_ok, repaired=False, repair_msg=None):
+    def _download_done(self, wid, steamcmd_ok, code="ok", err_msg="", repaired=False, repair_msg=None):
         title = self.title_by_id.get(wid, wid)
+        card = self.cards.get(wid)
+        if card:
+            card.set_applying(False)
         verified, detail = verify_workshop_download(wid) if steamcmd_ok else (False, None)
 
         if verified:
             self.status_label.set_markup(f"<span foreground='#2ecc71'>Descarga confirmada: {GLib.markup_escape_text(title)}</span>")
             self.append_log(f"--- Verificado en disco: {title} listo para usar ---\n")
-            card = self.cards.get(wid)
             if card:
                 card.set_badge("Ya la tienes")
             if wid == self._selected_wid:
                 self.detail_download_btn.set_sensitive(False)
-            extra = f"\n\nSe detecto y corrigio automaticamente una incompatibilidad conocida: {repair_msg}" if repaired else ""
+            self.toast_overlay.show_toast(f"Descargado y listo: {title}", "emblem-ok-symbolic", duration_ms=3500)
+            extra = f"\n\nSe detectó y corrigió automáticamente una incompatibilidad conocida: {repair_msg}" if repaired else ""
             self.show_result_dialog(
                 Gtk.MessageType.INFO, "Descarga completada",
-                f"'{title}' se descargo correctamente y ya esta disponible en la lista principal.{extra}",
+                f"'{title}' se descargó correctamente y ya está disponible en la biblioteca.{extra}",
             )
             if self.on_downloaded:
                 self.on_downloaded()
         else:
-            reason = "steamcmd no confirmo la descarga (revisa el log)" if not steamcmd_ok else detail
-            self.status_label.set_markup(f"<span foreground='#e74c3c'>Fallo la descarga: {GLib.markup_escape_text(title)}</span>")
+            reason = (err_msg or "steamcmd no confirmó la descarga (revisa el registro)") if not steamcmd_ok else detail
+            self.status_label.set_markup(f"<span foreground='#e74c3c'>Falló la descarga: {GLib.markup_escape_text(title)}</span>")
             self.append_log(f"--- Descarga fallida o no verificada: {reason} ---\n")
-            self.show_failed_download_dialog(wid, title, reason)
+            self.show_failed_download_dialog(wid, title, reason, code=code)
         return False
 
     def show_result_dialog(self, message_type, title, text):
@@ -759,22 +942,24 @@ class WorkshopBrowserWindow(Gtk.Window):
         dialog.run()
         dialog.destroy()
 
-    def show_failed_download_dialog(self, wid, title, reason):
+    def show_failed_download_dialog(self, wid, title, reason, code="failed"):
         dialog = Gtk.MessageDialog(
             transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
-            text="La descarga no se pudo confirmar",
+            text="No se pudo completar la descarga directa",
         )
         dialog.format_secondary_text(
-            f"'{title}' no aparece instalado tras la descarga.\n\nMotivo: {reason}\n\n"
-            "steamcmd con login anonimo a veces no puede descargar un item concreto (por ejemplo "
-            "si necesita tu cuenta real). Puedes abrirlo en Steam y suscribirte ahi en su lugar."
+            f"«{title}» no quedó instalado tras la descarga.\n\nMotivo: {reason}\n\n"
+            "Puedes renovar tu sesión de steamcmd o abrirlo en Steam (al suscribirte lo detectaremos automáticamente)."
         )
-        dialog.add_buttons(
-            "Abrir en Steam", Gtk.ResponseType.APPLY,
-            Gtk.STOCK_CLOSE, Gtk.ResponseType.CLOSE,
-        )
+        RESP_RELOGIN = 10
+        dialog.add_button("Cerrar", Gtk.ResponseType.CLOSE)
+        if code in ("login_required", "anonymous_blocked"):
+            dialog.add_button("Configurar / renovar cuenta…", RESP_RELOGIN)
+        steam_btn = dialog.add_button("Abrir en Steam (auto-detectar)", Gtk.ResponseType.APPLY)
+        steam_btn.get_style_context().add_class("suggested-action")
         response = dialog.run()
         dialog.destroy()
         if response == Gtk.ResponseType.APPLY:
             self._open_in_steam(wid)
-            self.status_label.set_text("Abriendo el item en Steam. Suscribete y luego pulsa 'Refrescar lista' en la ventana principal.")
+        elif response == RESP_RELOGIN:
+            self._open_steam_account_dialog(pending_wid=wid)

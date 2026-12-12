@@ -76,5 +76,77 @@ class ThumbTest(unittest.TestCase):
         self.assertIsNone(steam_api.download_workshop_thumb("t_file", "file:///etc/passwd"))
 
 
+class _FakeProc:
+    def __init__(self, lines):
+        self.stdout = iter(lines)
+
+    def wait(self):
+        return 0
+
+
+class DownloadTest(unittest.TestCase):
+    def test_invalid_wid_rejected(self):
+        logs = []
+        ok, code, _ = steam_api.download_workshop_item_detailed("abc;rm", logs.append)
+        self.assertFalse(ok)
+        self.assertEqual(code, "invalid_id")
+
+    def test_anonymous_fails_fast_without_retrying(self):
+        calls = []
+
+        def fake_popen(cmd, **_kwargs):
+            calls.append(cmd)
+            return _FakeProc(["ERROR! Download item 12345 failed (No connection).\n"])
+
+        with patch.object(steam_api.shutil, "which", return_value="/usr/bin/steamcmd"), \
+                patch.object(steam_api.subprocess, "Popen", side_effect=fake_popen):
+            ok, code, _ = steam_api.download_workshop_item_detailed("12345", lambda _l: None, username="anonymous")
+        self.assertFalse(ok)
+        self.assertEqual(code, "anonymous_blocked")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("anonymous", calls[0])
+
+    def test_authenticated_user_detects_login_required_fast(self):
+        calls = []
+
+        def fake_popen(cmd, **_kwargs):
+            calls.append(cmd)
+            return _FakeProc(["Cached credentials not found, please log in.\n"])
+
+        with patch.object(steam_api.shutil, "which", return_value="/usr/bin/steamcmd"), \
+                patch.object(steam_api.subprocess, "Popen", side_effect=fake_popen):
+            ok, code, _ = steam_api.download_workshop_item_detailed("12345", lambda _l: None, username="myuser")
+        self.assertFalse(ok)
+        self.assertEqual(code, "login_required")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("myuser", calls[0])
+
+    def test_authenticated_success_relocates_alternate_download_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alt_dir = os.path.join(tmp, "alt", "99999")
+            target_root = os.path.join(tmp, "workshop")
+            os.makedirs(alt_dir)
+            with open(os.path.join(alt_dir, "project.json"), "w") as f:
+                f.write('{"title": "Test WP"}')
+
+            def fake_popen(cmd, **_kwargs):
+                return _FakeProc([f'Success. Downloaded item 99999 to "{alt_dir}" (1024 bytes)\n'])
+
+            with patch.object(steam_api, "WORKSHOP_DIR", target_root), \
+                    patch.object(steam_api.shutil, "which", return_value="/usr/bin/steamcmd"), \
+                    patch.object(steam_api.subprocess, "Popen", side_effect=fake_popen):
+                ok, code, _ = steam_api.download_workshop_item_detailed("99999", lambda _l: None, username="myuser")
+            self.assertTrue(ok)
+            self.assertEqual(code, "ok")
+            self.assertTrue(os.path.isfile(os.path.join(target_root, "99999", "project.json")))
+
+    def test_set_and_get_steam_username(self):
+        with patch.object(steam_api, "save_config"):
+            steam_api.set_steam_username("  player1  ")
+            self.assertEqual(steam_api.get_steam_username(), "player1")
+            steam_api.set_steam_username("")
+            self.assertEqual(steam_api.get_steam_username(), "")
+
+
 if __name__ == "__main__":
     unittest.main()
