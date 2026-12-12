@@ -26,7 +26,11 @@ from .config import (
     load_fps, set_fps, FPS_OPTIONS,
     has_hidden_password,
 )
-from .ui import icon_button, open_in_steam, apply_css, WallpaperCard, CARD_SIZE
+from .ui import (
+    icon_button, open_in_steam, apply_css, WallpaperCard, CARD_SIZE, CARD_SIZES,
+    DEFAULT_CARD_SIZE_KEY, THEME_PRESETS, DEFAULT_THEME, RoundedImage, ToastOverlay,
+    extract_dominant_color,
+)
 from .workshop_window import WorkshopBrowserWindow
 from .playlist_window import PlaylistWindow
 from .properties_window import PropertiesDialog
@@ -56,8 +60,8 @@ TAB_ICONS = {
 
 class PickerWindow(Gtk.Window):
     def __init__(self):
-        super().__init__(title="Fondos de pantalla")
-        self.set_default_size(1400, 860)
+        super().__init__(title="Elegir Fondo")
+        self.set_default_size(1420, 880)
 
         self.monitors = detect_monitors() or ["DP-2"]
         self.assignments = load_current_assignments(self.monitors)
@@ -66,6 +70,9 @@ class PickerWindow(Gtk.Window):
         self.speed = load_speed()
 
         ui_state = load_ui_state()
+        self.theme_name = ui_state.get("theme") if ui_state.get("theme") in THEME_PRESETS else DEFAULT_THEME
+        self.accent_mode = ui_state.get("accent_mode") if ui_state.get("accent_mode") in ("preset", "auto") else "preset"
+        self.card_size_key = ui_state.get("card_size") if ui_state.get("card_size") in CARD_SIZES else DEFAULT_CARD_SIZE_KEY
         self.target_monitor = ui_state.get("target_monitor") if ui_state.get("target_monitor") in self.monitors else self.monitors[0]
         self.current_tab = ui_state.get("tab") if ui_state.get("tab") in TABS else "Todos"
         # Si se cerro la app estando en "Ocultos" y hay contraseña configurada, no
@@ -81,30 +88,42 @@ class PickerWindow(Gtk.Window):
         self.favorite_ids = load_favorite_ids()
         self.recent_ids = load_recent_ids()
         self.known_bad = load_known_bad()
+        self.compat_history = {}
         self.workshop_window = None
         self.playlist_window = None
         self._detail_wid = None
+        self._detail_accent_provider = Gtk.CssProvider()
         self.placeholder_pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, *CARD_SIZE)
-        self.placeholder_pixbuf.fill(0x2f3140ff)
+        self.placeholder_pixbuf.fill(0x262836ff)
+
+        # Cabecera moderna integrada (HeaderBar)
+        self.headerbar = self._build_headerbar(ui_state)
+        self.set_titlebar(self.headerbar)
 
         root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        self.add(root)
+        self.toast_overlay = ToastOverlay(root)
+        self.add(self.toast_overlay)
 
         root.pack_start(self._build_sidebar(), False, False, 0)
 
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        content.set_border_width(14)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        content.set_border_width(12)
         root.pack_start(content, True, True, 0)
 
-        content.pack_start(self._build_header(ui_state), False, False, 0)
-        content.pack_start(self._build_monitor_row(), False, False, 0)
+        # Fila compacta de monitores (solo visible si hay >1 monitor) + chips de filtros activos
+        self.monitor_strip = self._build_monitor_row()
+        content.pack_start(self.monitor_strip, False, False, 0)
+
+        self.active_filters_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.active_filters_box.set_no_show_all(True)
+        content.pack_start(self.active_filters_box, False, False, 0)
 
         self.flowbox = Gtk.FlowBox()
         self.flowbox.set_valign(Gtk.Align.START)
         self.flowbox.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
         self.flowbox.set_activate_on_single_click(False)
-        self.flowbox.set_row_spacing(14)
-        self.flowbox.set_column_spacing(14)
+        self.flowbox.set_row_spacing(12)
+        self.flowbox.set_column_spacing(12)
         self.flowbox.set_homogeneous(True)
         self.flowbox.set_filter_func(self._filter_func)
         self.flowbox.set_sort_func(self._sort_func)
@@ -116,7 +135,13 @@ class PickerWindow(Gtk.Window):
         scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scrolled.set_shadow_type(Gtk.ShadowType.IN)
         scrolled.add(self.flowbox)
-        content.pack_start(scrolled, True, True, 0)
+
+        self.grid_stack = Gtk.Stack()
+        self.grid_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.grid_stack.set_transition_duration(150)
+        self.grid_stack.add_named(scrolled, "grid")
+        self.grid_stack.add_named(self._build_empty_state(), "empty")
+        content.pack_start(self.grid_stack, True, True, 0)
 
         content.pack_start(self._build_bottom_bar(), False, False, 0)
 
@@ -129,6 +154,8 @@ class PickerWindow(Gtk.Window):
         self.connect("key-press-event", self.on_key_press)
         self.connect("destroy", self.on_destroy)
 
+        self._apply_current_theme()
+
         self._apply_seen = {mon: load_json(os.path.join(CONF_DIR, f"status_{mon}.json"), {}).get("token")
                             for mon in self.monitors}
         self.live_preview = LivePreview()
@@ -138,62 +165,49 @@ class PickerWindow(Gtk.Window):
 
     # -- Construccion de la interfaz ------------------------------------------
 
-    def _build_sidebar(self):
-        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        sidebar.set_size_request(210, -1)
-        sidebar.set_border_width(12)
-        sidebar.get_style_context().add_class("wpe-sidebar")
+    def _build_headerbar(self, ui_state):
+        hb = Gtk.HeaderBar()
+        hb.set_show_close_button(True)
+        hb.get_style_context().add_class("wpe-headerbar")
 
-        self.tab_buttons = {}
-        first = None
-        for key in TABS:
-            btn, _ = make_nav_radio(first, TAB_ICONS[key], TAB_LABELS[key])
-            if first is None:
-                first = btn
-            btn.set_active(key == self.current_tab)
-            btn.connect("toggled", self.on_tab_toggled, key)
-            sidebar.pack_start(btn, False, False, 0)
-            self.tab_buttons[key] = btn
+        brand = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        brand_title = Gtk.Label(label="Elegir Fondo", xalign=0)
+        brand_title.get_style_context().add_class("title")
+        self.header_subtitle = Gtk.Label(label="Cargando biblioteca...", xalign=0)
+        self.header_subtitle.get_style_context().add_class("subtitle")
+        brand.pack_start(brand_title, False, False, 0)
+        brand.pack_start(self.header_subtitle, False, False, 0)
+        hb.pack_start(brand)
 
-        workshop_btn = make_nav_button("network-workgroup-symbolic", "Workshop")
-        workshop_btn.connect("clicked", self.on_open_workshop_browser)
-        sidebar.pack_start(workshop_btn, False, False, 0)
-
-        sidebar.pack_start(Gtk.Separator(), False, False, 8)
-        monitors_title = Gtk.Label(label="MONITORES", xalign=0)
-        monitors_title.get_style_context().add_class("wpe-detail-section-title")
-        sidebar.pack_start(monitors_title, False, False, 0)
-
-        self.sidebar_monitors_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        sidebar.pack_start(self.sidebar_monitors_box, False, False, 0)
-        self._fill_sidebar_monitors()
-
-        sidebar.pack_start(Gtk.Box(), True, True, 0)  # empuja "Ajustes" abajo
-
-        settings_btn = make_nav_button("preferences-system-symbolic", "Ajustes")
-        settings_btn.connect("clicked", self.on_open_settings)
-        sidebar.pack_start(settings_btn, False, False, 0)
-
-        return sidebar
-
-    def _build_header(self, ui_state):
-        header_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-
+        # Buscador protagonista centrado
         self.search_entry = Gtk.SearchEntry()
         self.search_entry.set_placeholder_text("Buscar wallpapers... (Ctrl+F)")
         self.search_entry.get_style_context().add_class("wpe-search-big")
-        self.search_entry.set_hexpand(True)
+        self.search_entry.set_size_request(330, -1)
         self.search_entry.connect("search-changed", self.on_filters_changed)
-        header_box.pack_start(self.search_entry, True, True, 0)
+        hb.set_custom_title(self.search_entry)
 
-        self.filters_btn = FiltersMenuButton(
-            [], ["Everyone", "Questionable", "Mature", "Desconocido"],
-            on_change=self.on_filters_changed,
-            initial_ratings=ui_state.get("ratings", ["Everyone"]),
-            type_options=["Scene", "Video", "Web"],
-            initial_types=ui_state.get("types", []),
-        )
-        header_box.pack_start(self.filters_btn, False, False, 0)
+        # Controles a la derecha: Reproducción, Tamaño S/M/L, Orden, Filtros
+        playback_btn = self._build_playback_button()
+        hb.pack_end(playback_btn)
+
+        zoom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        zoom_box.get_style_context().add_class("linked")
+        self.zoom_buttons = {}
+        first_z = None
+        for key in ("S", "M", "L"):
+            zbtn = (Gtk.RadioButton.new_with_label_from_widget(first_z, key)
+                    if first_z else Gtk.RadioButton.new_with_label(None, key))
+            if first_z is None:
+                first_z = zbtn
+            zbtn.set_mode(False)
+            zbtn.get_style_context().add_class("wpe-zoom-btn")
+            zbtn.set_tooltip_text({"S": "Tarjetas compactas", "M": "Tarjetas medianas", "L": "Tarjetas grandes"}[key])
+            zbtn.set_active(key == self.card_size_key)
+            zbtn.connect("toggled", self.on_card_size_toggled, key)
+            zoom_box.pack_start(zbtn, False, False, 0)
+            self.zoom_buttons[key] = zbtn
+        hb.pack_end(zoom_box)
 
         self.sort_combo = Gtk.ComboBoxText()
         for option in SORT_OPTIONS:
@@ -202,33 +216,35 @@ class PickerWindow(Gtk.Window):
         sort_options_list = list(SORT_OPTIONS.keys())
         self.sort_combo.set_active(sort_options_list.index(saved_sort) if saved_sort in sort_options_list else 0)
         self.sort_combo.connect("changed", self.on_sort_changed)
-        header_box.pack_start(self.sort_combo, False, False, 0)
+        hb.pack_end(self.sort_combo)
 
-        return header_box
+        self.filters_btn = FiltersMenuButton(
+            [], ["Everyone", "Questionable", "Mature", "Desconocido"],
+            on_change=self.on_filters_changed,
+            initial_ratings=ui_state.get("ratings", ["Everyone"]),
+            type_options=["Scene", "Video", "Web"],
+            initial_types=ui_state.get("types", []),
+        )
+        hb.pack_end(self.filters_btn)
 
-    def _build_monitor_row(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        title = Gtk.Label(label="MONITOR ACTIVO", xalign=0)
-        title.get_style_context().add_class("wpe-detail-section-title")
-        box.pack_start(title, False, False, 0)
+        return hb
 
-        chips_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        # solo las pantallas viven en este contenedor interno, para poder reconstruirlas sin tocar "Reproducción"
-        self.chips_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        chips_box.pack_start(self.chips_box, False, False, 0)
-        self._fill_chips()
+    def _build_playback_button(self):
+        playback_btn = Gtk.MenuButton()
+        pb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        pb_box.pack_start(Gtk.Image.new_from_icon_name("preferences-desktop-display-symbolic", Gtk.IconSize.BUTTON), False, False, 0)
+        pb_box.pack_start(Gtk.Label(label="Reproducción"), False, False, 0)
+        playback_btn.add(pb_box)
+        playback_btn.set_tooltip_text("Escalado, audio, velocidad y FPS del monitor activo")
 
-        playback_btn = Gtk.MenuButton(label="Reproducción")
-        playback_btn.set_tooltip_text("Escalado, audio y velocidad del monitor activo")
         popover = Gtk.Popover()
         controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        controls.set_border_width(16)
+        controls.set_border_width(14)
         popover.add(controls)
         playback_btn.set_popover(popover)
         popover.set_relative_to(playback_btn)
-        chips_box.pack_end(playback_btn, False, False, 0)
 
-        controls.pack_start(Gtk.Label(label="Escalado:"), False, False, 0)
+        controls.pack_start(Gtk.Label(label="Escalado:", xalign=0), False, False, 0)
         self.scaling_combo = Gtk.ComboBoxText()
         for mode in SCALING_MODES:
             self.scaling_combo.append_text(SCALING_LABELS.get(mode, mode))
@@ -237,27 +253,23 @@ class PickerWindow(Gtk.Window):
         self.scaling_combo.connect("changed", self.on_scaling_changed)
         controls.pack_start(self.scaling_combo, False, False, 0)
 
-        controls.pack_start(Gtk.Label(label="Audio:"), False, False, 0)
+        controls.pack_start(Gtk.Label(label="Audio:", xalign=0), False, False, 0)
+        audio_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.audio_toggle = Gtk.ToggleButton()
         self.audio_toggle.set_relief(Gtk.ReliefStyle.NONE)
         self.audio_toggle.connect("toggled", self.on_audio_toggled)
-        controls.pack_start(self.audio_toggle, False, False, 0)
+        audio_row.pack_start(self.audio_toggle, False, False, 0)
 
         self.volume_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL)
         self.volume_scale.set_range(0, 100)
         self.volume_scale.set_draw_value(False)
-        self.volume_scale.set_size_request(90, -1)
+        self.volume_scale.set_size_request(130, -1)
         self.volume_scale.set_tooltip_text("Volumen")
         self.volume_scale.connect("value-changed", self.on_volume_changed)
         self.volume_scale.connect("button-release-event", self.on_volume_release)
-        controls.pack_start(self.volume_scale, False, False, 0)
+        audio_row.pack_start(self.volume_scale, True, True, 0)
+        controls.pack_start(audio_row, False, False, 0)
 
-        # handler_block imprescindible aqui: set_active() dispara "toggled" de forma
-        # SINCRONA en GTK si el estado cambia, y self.status_label (referenciado dentro
-        # de on_audio_toggled) todavia no existe en este punto de la construccion —
-        # se crea mas tarde en _build_bottom_bar(). Sin el bloqueo, arrancar la app con
-        # el audio activado guardado en audio.json crasheaba con AttributeError en cada
-        # inicio (visto en produccion real, journalctl confirma 4 crashes seguidos).
         audio_conf = self.audio.get(self.target_monitor, {})
         self.audio_toggle.handler_block_by_func(self.on_audio_toggled)
         self.audio_toggle.set_active(not audio_conf.get("muted", True))
@@ -265,7 +277,7 @@ class PickerWindow(Gtk.Window):
         self.volume_scale.set_value(audio_conf.get("volume", DEFAULT_VOLUME))
         self._sync_audio_widgets()
 
-        controls.pack_start(Gtk.Label(label="Velocidad:"), False, False, 0)
+        controls.pack_start(Gtk.Label(label="Velocidad:", xalign=0), False, False, 0)
         self.speed_combo = Gtk.ComboBoxText()
         for s in SPEED_OPTIONS:
             self.speed_combo.append_text(f"{s:g}x")
@@ -280,7 +292,7 @@ class PickerWindow(Gtk.Window):
                 "Tu version de linux-wallpaperengine no soporta --speed (requiere un motor parcheado)")
         controls.pack_start(self.speed_combo, False, False, 0)
 
-        controls.pack_start(Gtk.Label(label="Fotogramas por segundo (todas las pantallas):"), False, False, 0)
+        controls.pack_start(Gtk.Label(label="Fotogramas por segundo (todas las pantallas):", xalign=0), False, False, 0)
         self.fps_combo = Gtk.ComboBoxText()
         for fps in FPS_OPTIONS:
             self.fps_combo.append(str(fps), f"{fps} fps")
@@ -290,29 +302,119 @@ class PickerWindow(Gtk.Window):
         controls.pack_start(self.fps_combo, False, False, 0)
 
         controls.show_all()
+        return playback_btn
 
-        box.pack_start(chips_box, False, False, 0)
+    def _build_empty_state(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        outer.set_halign(Gtk.Align.CENTER)
+        outer.set_valign(Gtk.Align.CENTER)
+        outer.set_border_width(24)
+
+        self.empty_icon = Gtk.Image.new_from_icon_name("system-search-symbolic", Gtk.IconSize.DIALOG)
+        self.empty_icon.set_opacity(0.45)
+        outer.pack_start(self.empty_icon, False, False, 0)
+
+        self.empty_title = Gtk.Label(label="Sin resultados")
+        self.empty_title.get_style_context().add_class("wpe-empty-title")
+        outer.pack_start(self.empty_title, False, False, 0)
+
+        self.empty_subtitle = Gtk.Label(label="Prueba cambiando el texto de búsqueda o limpiando los filtros.")
+        self.empty_subtitle.get_style_context().add_class("wpe-empty-subtitle")
+        self.empty_subtitle.set_line_wrap(True)
+        outer.pack_start(self.empty_subtitle, False, False, 0)
+
+        self.empty_clear_btn = icon_button("Limpiar filtros", "edit-clear-symbolic")
+        self.empty_clear_btn.get_style_context().add_class("suggested-action")
+        self.empty_clear_btn.set_halign(Gtk.Align.CENTER)
+        self.empty_clear_btn.connect("clicked", lambda *_: self._clear_all_filters())
+        outer.pack_start(self.empty_clear_btn, False, False, 6)
+        return outer
+
+    def _build_sidebar(self):
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sidebar.set_size_request(228, -1)
+        sidebar.set_border_width(12)
+        sidebar.get_style_context().add_class("wpe-sidebar")
+
+        lib_title = Gtk.Label(label="BIBLIOTECA", xalign=0)
+        lib_title.get_style_context().add_class("wpe-detail-section-title")
+        sidebar.pack_start(lib_title, False, False, 2)
+
+        self.tab_buttons = {}
+        first = None
+        for key in TABS:
+            btn, _ = make_nav_radio(first, TAB_ICONS[key], TAB_LABELS[key], show_count=True)
+            if first is None:
+                first = btn
+            btn.set_active(key == self.current_tab)
+            btn.connect("toggled", self.on_tab_toggled, key)
+            sidebar.pack_start(btn, False, False, 0)
+            self.tab_buttons[key] = btn
+
+        sidebar.pack_start(Gtk.Separator(), False, False, 6)
+        tools_title = Gtk.Label(label="HERRAMIENTAS", xalign=0)
+        tools_title.get_style_context().add_class("wpe-detail-section-title")
+        sidebar.pack_start(tools_title, False, False, 2)
+
+        workshop_btn = make_nav_button("network-workgroup-symbolic", "Workshop")
+        workshop_btn.connect("clicked", self.on_open_workshop_browser)
+        sidebar.pack_start(workshop_btn, False, False, 0)
+
+        rot_nav_btn = make_nav_button("media-playlist-repeat-symbolic", "Rotación")
+        rot_nav_btn.connect("clicked", self.on_open_playlist_window)
+        sidebar.pack_start(rot_nav_btn, False, False, 0)
+
+        prof_nav_btn = make_nav_button("preferences-desktop-symbolic", "Perfiles")
+        prof_nav_btn.connect("clicked", self._open_profiles)
+        sidebar.pack_start(prof_nav_btn, False, False, 0)
+
+        sidebar.pack_start(Gtk.Separator(), False, False, 6)
+        monitors_title = Gtk.Label(label="MONITORES", xalign=0)
+        monitors_title.get_style_context().add_class("wpe-detail-section-title")
+        sidebar.pack_start(monitors_title, False, False, 2)
+
+        self.sidebar_monitors_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sidebar.pack_start(self.sidebar_monitors_box, False, False, 0)
+        self._fill_sidebar_monitors()
+
+        sidebar.pack_start(Gtk.Box(), True, True, 0)  # empuja "Ajustes" abajo
+
+        settings_btn = make_nav_button("preferences-system-symbolic", "Ajustes y tema")
+        settings_btn.connect("clicked", self.on_open_settings)
+        sidebar.pack_start(settings_btn, False, False, 0)
+
+        return sidebar
+
+    def _build_monitor_row(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.set_no_show_all(True)
+        title = Gtk.Label(label="PANTALLA:", xalign=0)
+        title.get_style_context().add_class("wpe-detail-section-title")
+        title.show()
+        box.pack_start(title, False, False, 0)
+        self.chips_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.pack_start(self.chips_box, False, False, 0)
+        self._fill_chips()
+        box.set_visible(len(self.monitors) > 1)
         return box
 
     def _build_bottom_bar(self):
         bottom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        bottom_box.get_style_context().add_class("wpe-bottom-bar")
 
         self.status_label = Gtk.Label(label="Cargando...")
         self.status_label.set_halign(Gtk.Align.START)
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status_label.get_style_context().add_class("dim-label")
         bottom_box.pack_start(self.status_label, True, True, 0)
 
         self.show_hidden_check = Gtk.CheckButton(label="Mostrar ocultos")
         self.show_hidden_check.connect("toggled", self.on_show_hidden_toggled)
         bottom_box.pack_start(self.show_hidden_check, False, False, 0)
 
-        rotation_btn = icon_button("Rotacion", "media-playlist-repeat-symbolic")
-        rotation_btn.connect("clicked", self.on_open_playlist_window)
-        bottom_box.pack_start(rotation_btn, False, False, 0)
-
         self._build_bulk_actions_menu(bottom_box)
 
         refresh_btn = icon_button("Actualizar", "view-refresh-symbolic")
-        refresh_btn.get_style_context().add_class("suggested-action")
         refresh_btn.connect("clicked", self.on_refresh_clicked)
         bottom_box.pack_end(refresh_btn, False, False, 0)
 
@@ -355,21 +457,68 @@ class PickerWindow(Gtk.Window):
         bottom_box.pack_start(menu_btn, False, False, 0)
 
     def _build_detail_panel(self):
-        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        panel.set_size_request(300, -1)
-        panel.set_border_width(14)
-        panel.get_style_context().add_class("wpe-detail-panel")
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.set_size_request(320, -1)
+        outer.get_style_context().add_class("wpe-detail-panel")
 
-        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        # Barra superior de acento ambiental (tinte del fondo seleccionado)
+        self.detail_accent_bar = Gtk.Box()
+        self.detail_accent_bar.get_style_context().add_class("wpe-detail-accent-bar")
+        self.detail_accent_bar.get_style_context().add_provider(
+            self._detail_accent_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+        )
+        outer.pack_start(self.detail_accent_bar, False, False, 0)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        top_row.set_border_width(10)
+        top_label = Gtk.Label(label="DETALLE", xalign=0)
+        top_label.get_style_context().add_class("wpe-detail-section-title")
+        top_row.pack_start(top_label, True, True, 0)
+
         close_btn = Gtk.Button()
         close_btn.set_relief(Gtk.ReliefStyle.NONE)
         close_btn.set_image(Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON))
         close_btn.connect("clicked", lambda *_: self.flowbox.unselect_all())
         top_row.pack_end(close_btn, False, False, 0)
-        panel.pack_start(top_row, False, False, 0)
+        outer.pack_start(top_row, False, False, 0)
 
-        self.detail_image = Gtk.Image()
-        panel.pack_start(self.detail_image, False, False, 0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.get_style_context().add_class("wpe-borderless-scroll")
+        outer.pack_start(scroll, True, True, 0)
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        panel.set_margin_start(14)
+        panel.set_margin_end(14)
+        panel.set_margin_bottom(14)
+        scroll.add(panel)
+
+        # Portada panorámica redondeada + botón flotante de prueba en vivo
+        preview_overlay = Gtk.Overlay()
+        self.detail_image = RoundedImage(self.placeholder_pixbuf, width=286, height=161, radius=12)
+        preview_overlay.add(self.detail_image)
+
+        play_fab = Gtk.Button()
+        play_fab.set_relief(Gtk.ReliefStyle.NONE)
+        play_fab.get_style_context().add_class("wpe-play-fab")
+        play_fab.set_image(Gtk.Image.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON))
+        play_fab.set_tooltip_text(f"Probar en ventana ({PREVIEW_SECONDS} s)")
+        play_fab.set_halign(Gtk.Align.END)
+        play_fab.set_valign(Gtk.Align.END)
+        play_fab.set_margin_end(10)
+        play_fab.set_margin_bottom(10)
+        play_fab.connect("clicked", self._on_detail_live_preview)
+        preview_overlay.add_overlay(play_fab)
+
+        detail_eb = Gtk.EventBox()
+        detail_eb.set_visible_window(False)
+        detail_eb.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        detail_eb.add(preview_overlay)
+        detail_eb.connect("enter-notify-event", lambda *_: (self.detail_image.start_animation(), False)[1])
+        detail_eb.connect("leave-notify-event", lambda _w, e: (
+            False if e.detail == Gdk.NotifyType.INFERIOR else (self.detail_image.stop_animation(), False)[1]
+        ))
+        panel.pack_start(detail_eb, False, False, 0)
 
         title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.detail_title = Gtk.Label(xalign=0)
@@ -386,64 +535,85 @@ class PickerWindow(Gtk.Window):
         title_row.pack_start(self.detail_heart, False, False, 0)
         panel.pack_start(title_row, False, False, 0)
 
+        # Acción principal protagonista
         self.detail_assign_btn = icon_button("Asignar", "emblem-ok-symbolic")
         self.detail_assign_btn.get_style_context().add_class("suggested-action")
         self.detail_assign_btn.connect("clicked", self._on_detail_assign_clicked)
         panel.pack_start(self.detail_assign_btn, False, False, 0)
 
+        # Rejilla compacta 2x2 de acciones secundarias
+        actions_grid = Gtk.Grid()
+        actions_grid.set_row_spacing(6)
+        actions_grid.set_column_spacing(6)
+        actions_grid.set_column_homogeneous(True)
+
         preview_btn = icon_button("Vista previa", "view-fullscreen-symbolic")
         preview_btn.connect("clicked", self._on_detail_preview_clicked)
-        panel.pack_start(preview_btn, False, False, 0)
+        actions_grid.attach(preview_btn, 0, 0, 1, 1)
 
-        live_btn = icon_button("Probar en ventana", "media-playback-start-symbolic")
+        live_btn = icon_button("Probar", "media-playback-start-symbolic")
         live_btn.set_tooltip_text(f"Abre el fondo en una ventana propia durante {PREVIEW_SECONDS} s, sin tocar el escritorio")
         live_btn.connect("clicked", self._on_detail_live_preview)
-        panel.pack_start(live_btn, False, False, 0)
+        actions_grid.attach(live_btn, 1, 0, 1, 1)
 
-        rotation_btn = icon_button("Anadir a rotacion", "media-playlist-repeat-symbolic")
+        rotation_btn = icon_button("Rotación", "media-playlist-repeat-symbolic")
+        rotation_btn.set_tooltip_text("Añadir a la lista de rotación del monitor activo")
         rotation_btn.connect("clicked", self._on_detail_add_rotation)
-        panel.pack_start(rotation_btn, False, False, 0)
+        actions_grid.attach(rotation_btn, 0, 1, 1, 1)
 
         customize_btn = icon_button("Personalizar", "preferences-desktop-symbolic")
         customize_btn.connect("clicked", self._on_detail_customize_clicked)
-        panel.pack_start(customize_btn, False, False, 0)
+        actions_grid.attach(customize_btn, 1, 1, 1, 1)
+
+        panel.pack_start(actions_grid, False, False, 0)
 
         self.detail_repair_btn = icon_button("Reparar fallo conocido", "applications-utilities-symbolic")
         self.detail_repair_btn.connect("clicked", self._on_detail_repair_clicked)
+        self.detail_repair_btn.show_all()
         self.detail_repair_btn.set_no_show_all(True)
         self.detail_repair_btn.set_visible(False)
         panel.pack_start(self.detail_repair_btn, False, False, 0)
 
-        self.detail_hide_btn = icon_button("Ocultar", "list-remove-symbolic")
-        self.detail_hide_btn.connect("clicked", self._on_detail_hide_clicked)
-        panel.pack_start(self.detail_hide_btn, False, False, 0)
-
-        unsub_btn = icon_button("Desuscribirse", "user-trash-symbolic")
-        unsub_btn.connect("clicked", self._on_detail_unsub_clicked)
-        panel.pack_start(unsub_btn, False, False, 0)
-
-        panel.pack_start(Gtk.Separator(), False, False, 6)
+        panel.pack_start(Gtk.Separator(), False, False, 4)
 
         info_title = Gtk.Label(label="INFORMACION", xalign=0)
         info_title.get_style_context().add_class("wpe-detail-section-title")
         panel.pack_start(info_title, False, False, 0)
 
         self.detail_info_grid = Gtk.Grid()
-        self.detail_info_grid.set_row_spacing(4)
+        self.detail_info_grid.set_row_spacing(5)
         self.detail_info_grid.set_column_spacing(10)
         panel.pack_start(self.detail_info_grid, False, False, 0)
 
-        tags_title = Gtk.Label(label="ETIQUETAS", xalign=0)
+        tags_title = Gtk.Label(label="ETIQUETAS (clic para filtrar)", xalign=0)
         tags_title.get_style_context().add_class("wpe-detail-section-title")
-        panel.pack_start(tags_title, False, False, 8)
+        panel.pack_start(tags_title, False, False, 4)
 
         self.detail_tags_box = Gtk.FlowBox()
         self.detail_tags_box.set_selection_mode(Gtk.SelectionMode.NONE)
         self.detail_tags_box.set_max_children_per_line(4)
         self.detail_tags_box.set_min_children_per_line(1)
+        self.detail_tags_box.set_row_spacing(4)
+        self.detail_tags_box.set_column_spacing(4)
         panel.pack_start(self.detail_tags_box, False, False, 0)
 
-        return panel
+        panel.pack_start(Gtk.Separator(), False, False, 4)
+
+        # Acciones discretas al pie
+        danger_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        danger_row.set_homogeneous(True)
+        self.detail_hide_btn = icon_button("Ocultar", "list-remove-symbolic")
+        self.detail_hide_btn.connect("clicked", self._on_detail_hide_clicked)
+        danger_row.pack_start(self.detail_hide_btn, True, True, 0)
+
+        unsub_btn = icon_button("Borrar", "user-trash-symbolic")
+        unsub_btn.set_tooltip_text("Desuscribirse y borrar localmente")
+        unsub_btn.get_style_context().add_class("wpe-destructive")
+        unsub_btn.connect("clicked", self._on_detail_unsub_clicked)
+        danger_row.pack_start(unsub_btn, True, True, 0)
+        panel.pack_start(danger_row, False, False, 0)
+
+        return outer
 
     # -- Carga y cuadricula ---------------------------------------------------
 
@@ -474,7 +644,10 @@ class PickerWindow(Gtk.Window):
 
         self.rebuild_cards()
         self._sync_speed_combo()
-        self.status_label.set_text(f"{len(self.all_items)} wallpapers")
+        self._update_sidebar_counts()
+        self._refresh_filter_state()
+        if self.accent_mode == "auto":
+            self._apply_current_theme()
 
         if pending_thumb_ids:
             threading.Thread(target=self._generate_thumbs_thread, args=(pending_thumb_ids,), daemon=True).start()
@@ -503,6 +676,9 @@ class PickerWindow(Gtk.Window):
         card = self.cards.get(wid)
         if card:
             card.set_pixbuf(pixbuf)
+        for mon, assigned_wid in self.assignments.items():
+            if assigned_wid == wid:
+                self.update_monitor_label(mon)
         return False
 
     def rebuild_cards(self):
@@ -542,29 +718,211 @@ class PickerWindow(Gtk.Window):
     def _build_card(self, item):
         wid = item["id"]
         subtitle_parts = []
-        if item.get("type") and item["type"] not in ("Desconocido", "Scene"):
-            subtitle_parts.append(item["type"])
         if item.get("preset"):
             subtitle_parts.append("Preset")
         if item.get("tags"):
             subtitle_parts.append(item["tags"][0])
+        if item.get("rating") and item["rating"] not in ("Everyone", "Desconocido"):
+            subtitle_parts.append(item["rating"])
         subtitle = " · ".join(subtitle_parts)
 
         card = WallpaperCard(
             wid, item["title"], subtitle, item["pixbuf"],
             favorite=wid in self.favorite_ids, badge=self._badge_for(wid),
             assigned=(self.assignments.get(self.target_monitor) == wid),
+            kind=item.get("type"),
+            preview_path=item.get("preview_path"),
+            card_size=CARD_SIZES.get(self.card_size_key, CARD_SIZE),
+            assigned_label=f"En {self.target_monitor}",
         )
         card.on_assign = self.assign_and_apply
         card.on_preview = self.show_preview
+        card.on_live_preview = self.start_live_preview
         card.on_toggle_favorite = self.on_card_favorite_toggled
         card.on_context_menu = self.show_context_menu
         return card
 
     def _refresh_assigned_badges(self):
         current = self.assignments.get(self.target_monitor)
+        label = f"En {self.target_monitor}"
         for wid, card in self.cards.items():
-            card.set_assigned(wid == current)
+            card.set_assigned(wid == current, label=label)
+
+    # -- Tema, toasts, contadores y filtros activos ---------------------------
+
+    def _toast(self, message, icon_name="emblem-ok-symbolic", duration_ms=2600):
+        if hasattr(self, "toast_overlay") and self.toast_overlay is not None:
+            self.toast_overlay.show_toast(message, icon_name=icon_name, duration_ms=duration_ms)
+
+    def _apply_current_theme(self):
+        accent_hex = None
+        if self.accent_mode == "auto":
+            active_wid = self.assignments.get(self.target_monitor)
+            item = self.items_by_id.get(active_wid) if active_wid else None
+            is_light = THEME_PRESETS.get(self.theme_name, THEME_PRESETS[DEFAULT_THEME])["light"]
+            if item:
+                src = item.get("pixbuf") or item.get("thumb") or item.get("preview_path")
+                if src is not None and src is not self.placeholder_pixbuf:
+                    accent_hex = extract_dominant_color(src, is_light_theme=is_light)
+        apply_css(self.theme_name, accent_hex=accent_hex)
+
+    def _set_theme(self, theme_name, accent_mode=None, notify=True):
+        if theme_name in THEME_PRESETS:
+            self.theme_name = theme_name
+        if accent_mode in ("preset", "auto"):
+            self.accent_mode = accent_mode
+        self._apply_current_theme()
+        self.save_current_ui_state()
+        if notify:
+            label = THEME_PRESETS[self.theme_name]["label"]
+            extra = " + acento automático" if self.accent_mode == "auto" else ""
+            self._toast(f"Tema: {label}{extra}", "applications-graphics-symbolic")
+
+    def on_card_size_toggled(self, btn, key):
+        if not btn.get_active() or key not in CARD_SIZES:
+            return
+        self.card_size_key = key
+        w, h = CARD_SIZES[key]
+        for card in self.cards.values():
+            card.set_card_size(w, h)
+        self.save_current_ui_state()
+
+    def _update_sidebar_counts(self):
+        total_visible = sum(1 for it in self.all_items if it["id"] not in self.hidden_ids)
+        favs = sum(1 for it in self.all_items if it["id"] in self.favorite_ids and it["id"] not in self.hidden_ids)
+        recents = sum(1 for it in self.all_items if it["id"] in self.recent_ids and it["id"] not in self.hidden_ids)
+        animated = sum(
+            1 for it in self.all_items
+            if it.get("type") in ("Video", "Web") and it["id"] not in self.hidden_ids
+        )
+        hidden = sum(1 for it in self.all_items if it["id"] in self.hidden_ids)
+        counts = {
+            "Todos": total_visible,
+            "Favoritos": favs,
+            "Recientes": recents,
+            "Animados": animated,
+            "Ocultos": hidden,
+        }
+        for key, btn in self.tab_buttons.items():
+            lbl = getattr(btn, "count_label", None)
+            if lbl is not None:
+                val = counts.get(key, 0)
+                lbl.set_text(str(val))
+                lbl.set_visible(val > 0 or key == "Todos")
+
+    def _has_active_filters(self):
+        if self.search_entry.get_text().strip():
+            return True
+        if self.filters_btn.get_selected_tags() or self.filters_btn.get_selected_types():
+            return True
+        ratings = self.filters_btn.get_selected_ratings()
+        if ratings and ratings != ["Everyone"]:
+            return True
+        return False
+
+    def _update_active_filter_chips(self):
+        for child in list(self.active_filters_box.get_children()):
+            self.active_filters_box.remove(child)
+
+        chips = []
+        query = self.search_entry.get_text().strip()
+        if query:
+            chips.append((f'«{query}» ×', lambda *_: self.search_entry.set_text("")))
+        for tag in self.filters_btn.get_selected_tags():
+            chips.append((f"#{tag} ×", lambda _b, t=tag: self.filters_btn.set_tag_active(t, False)))
+        for kind in self.filters_btn.get_selected_types():
+            chips.append((f"{kind} ×", lambda _b, k=kind: self.filters_btn.set_type_active(k, False)))
+        ratings = self.filters_btn.get_selected_ratings()
+        if ratings and ratings != ["Everyone"]:
+            for r in ratings:
+                chips.append((f"{r} ×", lambda _b, rt=r: self.filters_btn.set_rating_active(rt, False)))
+
+        if not chips:
+            self.active_filters_box.hide()
+            return
+
+        for text, cb in chips:
+            btn = Gtk.Button(label=text)
+            btn.get_style_context().add_class("wpe-filter-chip")
+            btn.connect("clicked", cb)
+            btn.show_all()
+            self.active_filters_box.pack_start(btn, False, False, 0)
+
+        clear_btn = Gtk.Button(label="Limpiar filtros")
+        clear_btn.get_style_context().add_class("wpe-clear-filters")
+        clear_btn.connect("clicked", lambda *_: self._clear_all_filters())
+        clear_btn.show_all()
+        self.active_filters_box.pack_start(clear_btn, False, False, 4)
+
+        self.active_filters_box.show()
+
+    def _clear_all_filters(self):
+        self.search_entry.set_text("")
+        self.filters_btn.clear_all(default_ratings=("Everyone",))
+        self._refresh_filter_state()
+
+    def _item_matches_current_filters(self, item):
+        wid = item["id"]
+        if not self._passes_tab_filter(wid):
+            return False
+        query = self.search_entry.get_text().strip().lower()
+        if query and query not in item["title"].lower():
+            return False
+        selected_tags = self.filters_btn.get_selected_tags()
+        if selected_tags and not all(t in item["tags"] for t in selected_tags):
+            return False
+        selected_ratings = self.filters_btn.get_selected_ratings()
+        if selected_ratings and item["rating"] not in selected_ratings:
+            return False
+        selected_types = self.filters_btn.get_selected_types()
+        if selected_types and item["type"] not in selected_types:
+            return False
+        return True
+
+    def _refresh_filter_state(self):
+        self._update_active_filter_chips()
+        visible = sum(1 for item in self.all_items if self._item_matches_current_filters(item))
+        total = len(self.all_items)
+        tab_name = TAB_LABELS.get(self.current_tab, self.current_tab)
+        if hasattr(self, "header_subtitle"):
+            self.header_subtitle.set_text(
+                f"{tab_name} · {visible} de {total} · {self.target_monitor}"
+                if visible != total else f"{tab_name} · {total} fondos · {self.target_monitor}"
+            )
+        if hasattr(self, "status_label") and total:
+            self.status_label.set_text(
+                f"Mostrando {visible} de {total} wallpapers" if visible != total else f"{total} wallpapers"
+            )
+
+        if visible == 0 and total > 0:
+            if self._has_active_filters():
+                self.empty_icon.set_from_icon_name("system-search-symbolic", Gtk.IconSize.DIALOG)
+                self.empty_title.set_text("Ningún fondo coincide con los filtros")
+                self.empty_subtitle.set_text("Prueba con otra búsqueda o quita algún filtro activo.")
+                self.empty_clear_btn.set_visible(True)
+            elif self.current_tab == "Favoritos":
+                self.empty_icon.set_from_icon_name("starred-symbolic", Gtk.IconSize.DIALOG)
+                self.empty_title.set_text("Todavía no tienes favoritos")
+                self.empty_subtitle.set_text("Pulsa la estrella en cualquier fondo para guardarlo aquí.")
+                self.empty_clear_btn.set_visible(False)
+            elif self.current_tab == "Recientes":
+                self.empty_icon.set_from_icon_name("document-open-recent-symbolic", Gtk.IconSize.DIALOG)
+                self.empty_title.set_text("Sin historial reciente")
+                self.empty_subtitle.set_text("Los fondos que apliques aparecerán ordenados aquí.")
+                self.empty_clear_btn.set_visible(False)
+            elif self.current_tab == "Ocultos":
+                self.empty_icon.set_from_icon_name("view-conceal-symbolic", Gtk.IconSize.DIALOG)
+                self.empty_title.set_text("No hay fondos ocultos")
+                self.empty_subtitle.set_text("Puedes ocultar fondos desde el menú contextual o con la tecla Supr.")
+                self.empty_clear_btn.set_visible(False)
+            else:
+                self.empty_icon.set_from_icon_name("image-x-generic-symbolic", Gtk.IconSize.DIALOG)
+                self.empty_title.set_text("No hay fondos en esta vista")
+                self.empty_subtitle.set_text("Comprueba los filtros o actualiza la biblioteca.")
+                self.empty_clear_btn.set_visible(True)
+            self.grid_stack.set_visible_child_name("empty")
+        else:
+            self.grid_stack.set_visible_child_name("grid")
 
     # -- Filtro y orden del FlowBox ------------------------------------------
 
@@ -632,6 +990,7 @@ class PickerWindow(Gtk.Window):
 
     def on_filters_changed(self, *args):
         self.flowbox.invalidate_filter()
+        self._refresh_filter_state()
 
     def on_sort_changed(self, combo):
         self.flowbox.invalidate_sort()
@@ -649,6 +1008,7 @@ class PickerWindow(Gtk.Window):
         self.current_tab = label
         self.flowbox.invalidate_filter()
         self.flowbox.invalidate_sort()
+        self._refresh_filter_state()
         self.save_current_ui_state()
 
     def on_show_hidden_toggled(self, check):
@@ -670,12 +1030,20 @@ class PickerWindow(Gtk.Window):
         item = self.items_by_id.get(wid) if wid else None
         return item["title"] if item else (wid or "?")
 
+    def _monitor_pixbuf(self, mon):
+        wid = self.assignments.get(mon)
+        item = self.items_by_id.get(wid) if wid else None
+        return item.get("pixbuf") if item else self.placeholder_pixbuf
+
     def update_monitor_label(self, mon):
         text = self._monitor_subtitle(mon)
         for labels in (getattr(self, "monitor_chip_subtitles", {}), getattr(self, "sidebar_monitor_subtitles", {})):
             label_widget = labels.get(mon)
             if label_widget:
                 label_widget.set_text(text)
+        radio = getattr(self, "sidebar_monitor_radios", {}).get(mon)
+        if radio is not None and getattr(radio, "thumb_image", None) is not None:
+            radio.thumb_image.set_from_pixbuf(self._monitor_pixbuf(mon))
 
     def _fill_sidebar_monitors(self):
         for child in self.sidebar_monitors_box.get_children():
@@ -685,7 +1053,8 @@ class PickerWindow(Gtk.Window):
         first_mon = None
         for mon in self.monitors:
             btn, subtitle_label = make_nav_radio(
-                first_mon, "video-display-symbolic", mon, subtitle=self._monitor_subtitle(mon)
+                first_mon, "video-display-symbolic", mon, subtitle=self._monitor_subtitle(mon),
+                thumb_pixbuf=self._monitor_pixbuf(mon), use_thumb=True,
             )
             if first_mon is None:
                 first_mon = btn
@@ -733,6 +1102,8 @@ class PickerWindow(Gtk.Window):
             self._apply_seen[mon] = load_json(os.path.join(CONF_DIR, f"status_{mon}.json"), {}).get("token")
         self._fill_sidebar_monitors()
         self._fill_chips()
+        if hasattr(self, "monitor_strip"):
+            self.monitor_strip.set_visible(len(self.monitors) > 1)
         self._set_target_monitor(self.target_monitor)
         notes = []
         if added:
@@ -773,6 +1144,9 @@ class PickerWindow(Gtk.Window):
         self._sync_scaling_combo()
         self._sync_audio_widgets()
         self._sync_speed_combo()
+        self._refresh_filter_state()
+        if self.accent_mode == "auto":
+            self._apply_current_theme()
         self.save_current_ui_state()
 
     def _sync_scaling_combo(self):
@@ -917,6 +1291,7 @@ class PickerWindow(Gtk.Window):
         subprocess.Popen([APPLY_SCRIPT, f"{monitor}={wid}"])
         title = self.items_by_id.get(wid, {}).get("title", wid)
         self.status_label.set_text(f"Aplicando en {monitor}: {title}")
+        self._toast(f"Aplicando en {monitor}: {title}", "emblem-ok-symbolic")
 
     def _refresh_compat(self):
         """Recarga el historial de compatibilidad (lo escribe el vigilante 15 s despues de aplicar) y
@@ -963,8 +1338,12 @@ class PickerWindow(Gtk.Window):
                 self.recent_ids = record_recent(wid)
                 title = self.items_by_id.get(wid, {}).get("title", wid)
                 self.status_label.set_text(f"Fondo iniciado en {monitor}: {title}")
+                self._update_sidebar_counts()
                 self.flowbox.invalidate_filter()
                 self.flowbox.invalidate_sort()
+                self._refresh_filter_state()
+                if self.accent_mode == "auto" and monitor == self.target_monitor:
+                    self._apply_current_theme()
         return True
 
     def get_selected_ids(self):
@@ -978,8 +1357,16 @@ class PickerWindow(Gtk.Window):
         else:
             self.favorite_ids.discard(wid)
         save_favorite_ids(self.favorite_ids)
+        self._update_sidebar_counts()
         if self.current_tab == "Favoritos":
             self.flowbox.invalidate_filter()
+            self._refresh_filter_state()
+        title = self.items_by_id.get(wid, {}).get("title", wid)
+        self._toast(
+            f"Añadido a favoritos: {title}" if is_favorite else f"Quitado de favoritos: {title}",
+            "starred-symbolic" if is_favorite else "non-starred-symbolic",
+            duration_ms=1900,
+        )
         if wid == self._detail_wid:
             self.detail_heart.handler_block_by_func(self._on_detail_heart_toggled)
             self.detail_heart.set_active(is_favorite)
@@ -996,9 +1383,12 @@ class PickerWindow(Gtk.Window):
         for wid in ids:
             self._set_hidden(wid, make_hidden)
         save_hidden_ids(self.hidden_ids)
+        self._update_sidebar_counts()
         self.flowbox.invalidate_filter()
+        self._refresh_filter_state()
         action = "Ocultado(s)" if make_hidden else "Mostrado(s) de nuevo"
         self.status_label.set_text(f"{action}: {len(ids)} wallpaper(s)")
+        self._toast(f"{action}: {len(ids)} fondo(s)", "view-conceal-symbolic" if make_hidden else "view-reveal-symbolic")
 
     def _set_hidden(self, wid, hidden):
         if hidden:
@@ -1089,10 +1479,22 @@ class PickerWindow(Gtk.Window):
         big = None
         if item.get("preview_path") and os.path.isfile(item["preview_path"]):
             try:
-                big = GdkPixbuf.Pixbuf.new_from_file_at_scale(item["preview_path"], 272, 153, True)
+                big = GdkPixbuf.Pixbuf.new_from_file_at_scale(item["preview_path"], 340, 191, True)
             except Exception:
                 big = None
-        self.detail_image.set_from_pixbuf(big or item.get("pixbuf"))
+        shown_pb = big or item.get("pixbuf") or self.placeholder_pixbuf
+        self.detail_image.set_from_pixbuf(shown_pb)
+        self.detail_image.set_animation_path(item.get("preview_path"))
+
+        # Tinte ambiental dinámico en la barra superior del panel de detalle
+        is_light = THEME_PRESETS.get(self.theme_name, THEME_PRESETS[DEFAULT_THEME])["light"]
+        dom = extract_dominant_color(shown_pb, is_light_theme=is_light)
+        if dom:
+            self._detail_accent_provider.load_from_data(
+                f".wpe-detail-accent-bar {{ background-color: {dom}; }}".encode("utf-8")
+            )
+        else:
+            self._detail_accent_provider.load_from_data(b"")
 
         self.detail_title.set_text(item["title"])
 
@@ -1129,13 +1531,29 @@ class PickerWindow(Gtk.Window):
 
         for child in list(self.detail_tags_box.get_children()):
             self.detail_tags_box.remove(child)
+        active_tags = set(self.filters_btn.get_selected_tags())
         for tag in item.get("tags", []):
-            chip = Gtk.Label(label=tag)
+            chip = Gtk.Button(label=f"#{tag}")
             chip.get_style_context().add_class("wpe-tag-chip")
+            if tag in active_tags:
+                chip.get_style_context().add_class("wpe-filter-chip")
+            chip.set_tooltip_text(f"Filtrar biblioteca por «{tag}»")
+            chip.connect("clicked", self._on_detail_tag_clicked, tag)
             self.detail_tags_box.add(chip)
         self.detail_tags_box.show_all()
 
         self.detail_revealer.set_reveal_child(True)
+
+    def _on_detail_tag_clicked(self, _btn, tag):
+        active = tag in self.filters_btn.get_selected_tags()
+        self.filters_btn.set_tag_active(tag, not active)
+        self._toast(
+            f"Filtro quitado: #{tag}" if active else f"Filtrando por #{tag}",
+            "system-search-symbolic",
+            duration_ms=1800,
+        )
+        if self._detail_wid:
+            self._update_detail_panel(self._detail_wid)
 
     def _update_detail_heart_icon(self):
         icon = "starred-symbolic" if self.detail_heart.get_active() else "non-starred-symbolic"
@@ -1203,6 +1621,7 @@ class PickerWindow(Gtk.Window):
             self._update_card_badge(wid)
             self.detail_repair_btn.set_visible(False)
             self.status_label.set_text(f"Reparado: {msg}")
+            self._toast("Wallpaper reparado correctamente", "emblem-ok-symbolic")
 
     def _remove_known_bad(self, wid):
         if wid not in self.known_bad:
@@ -1269,9 +1688,14 @@ class PickerWindow(Gtk.Window):
         if not self._detail_wid:
             return
         wid = self._detail_wid
-        self._set_hidden(wid, wid not in self.hidden_ids)
+        now_hidden = wid not in self.hidden_ids
+        self._set_hidden(wid, now_hidden)
         save_hidden_ids(self.hidden_ids)
+        self._update_sidebar_counts()
         self.flowbox.invalidate_filter()
+        self._refresh_filter_state()
+        self._toast("Wallpaper ocultado" if now_hidden else "Wallpaper visible de nuevo",
+                    "view-conceal-symbolic" if now_hidden else "view-reveal-symbolic")
 
     def _on_detail_unsub_clicked(self, button):
         if self._detail_wid:
@@ -1295,10 +1719,13 @@ class PickerWindow(Gtk.Window):
         big_pixbuf = None
         if preview_path and os.path.isfile(preview_path):
             try:
-                big_pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(preview_path, 680, 400, True)
+                big_pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(preview_path, 680, 382, True)
             except Exception:
                 big_pixbuf = None
-        image = Gtk.Image.new_from_pixbuf(big_pixbuf or pixbuf)
+        image = RoundedImage(big_pixbuf or pixbuf, width=680, height=382, radius=12)
+        if preview_path:
+            image.set_animation_path(preview_path)
+            image.start_animation()
         box.add(image)
 
         info_parts = [item["type"], item["rating"]] + item.get("tags", [])[:4]
@@ -1398,9 +1825,14 @@ class PickerWindow(Gtk.Window):
             menu.popup_at_widget(card.menu_btn, Gdk.Gravity.SOUTH_EAST, Gdk.Gravity.NORTH_EAST, None)
 
     def _toggle_hidden_single(self, wid):
-        self._set_hidden(wid, wid not in self.hidden_ids)
+        now_hidden = wid not in self.hidden_ids
+        self._set_hidden(wid, now_hidden)
         save_hidden_ids(self.hidden_ids)
+        self._update_sidebar_counts()
         self.flowbox.invalidate_filter()
+        self._refresh_filter_state()
+        self._toast("Wallpaper ocultado" if now_hidden else "Wallpaper visible de nuevo",
+                    "view-conceal-symbolic" if now_hidden else "view-reveal-symbolic")
 
     def add_to_rotation(self, wid, monitor):
         playlists = load_playlists()
@@ -1409,8 +1841,10 @@ class PickerWindow(Gtk.Window):
             data.setdefault("items", []).append(wid)
             save_playlists(playlists)
             self.status_label.set_text(f"Anadido a la rotacion de {monitor}")
+            self._toast(f"Añadido a la rotación de {monitor}", "media-playlist-repeat-symbolic")
         else:
             self.status_label.set_text("Ya estaba en la rotacion de esa pantalla")
+            self._toast(f"Ya estaba en la rotación de {monitor}", "dialog-information-symbolic")
 
     # -- Ventanas secundarias --------------------------------------------------
 
@@ -1450,11 +1884,40 @@ class PickerWindow(Gtk.Window):
             self.playlist_window.present()
 
     def on_open_settings(self, button):
-        dialog = Gtk.Dialog(title="Ajustes", transient_for=self, modal=True)
-        dialog.set_default_size(380, -1)
+        dialog = Gtk.Dialog(title="Ajustes y apariencia", transient_for=self, modal=True)
+        dialog.set_default_size(430, -1)
         box = dialog.get_content_area()
-        box.set_border_width(14)
+        box.set_border_width(16)
         box.set_spacing(10)
+
+        app_hdr = Gtk.Label(label="APARIENCIA", xalign=0)
+        app_hdr.get_style_context().add_class("wpe-detail-section-title")
+        box.add(app_hdr)
+
+        theme_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        theme_row.pack_start(Gtk.Label(label="Tema:", xalign=0), False, False, 0)
+        theme_combo = Gtk.ComboBoxText()
+        theme_keys = list(THEME_PRESETS.keys())
+        for key in theme_keys:
+            theme_combo.append(key, THEME_PRESETS[key]["label"])
+        theme_combo.set_active_id(self.theme_name)
+        theme_combo.connect("changed", lambda c: c.get_active_id() and self._set_theme(c.get_active_id()))
+        theme_row.pack_start(theme_combo, True, True, 0)
+        box.add(theme_row)
+
+        auto_accent_cb = Gtk.CheckButton(label="Color de acento automático según el fondo activo")
+        auto_accent_cb.set_active(self.accent_mode == "auto")
+        auto_accent_cb.connect(
+            "toggled",
+            lambda cb: self._set_theme(self.theme_name, accent_mode="auto" if cb.get_active() else "preset"),
+        )
+        box.add(auto_accent_cb)
+
+        box.add(Gtk.Separator())
+
+        lib_hdr = Gtk.Label(label="BIBLIOTECA Y PRIVACIDAD", xalign=0)
+        lib_hdr.get_style_context().add_class("wpe-detail-section-title")
+        box.add(lib_hdr)
 
         info = Gtk.Label(xalign=0)
         info.set_line_wrap(True)
@@ -1465,7 +1928,6 @@ class PickerWindow(Gtk.Window):
             "<tt>~/.config/wallpaperengine-picker/config.json</tt>"
         )
         box.add(info)
-        box.add(Gtk.Separator())
 
         pw_label = "Cambiar o quitar PIN de Ocultos..." if has_hidden_password() else "Proteger 'Ocultos' con PIN..."
         pw_btn = icon_button(pw_label, "dialog-password-symbolic")
@@ -1506,6 +1968,9 @@ class PickerWindow(Gtk.Window):
             "ratings": self.filters_btn.get_selected_ratings(),
             "types": self.filters_btn.get_selected_types(),
             "target_monitor": self.target_monitor,
+            "theme": self.theme_name,
+            "accent_mode": self.accent_mode,
+            "card_size": self.card_size_key,
         })
 
     def on_destroy(self, widget):
@@ -1516,7 +1981,9 @@ class PickerWindow(Gtk.Window):
 
 
 def main():
-    apply_css()
+    ui_state = load_ui_state()
+    theme = ui_state.get("theme") if ui_state.get("theme") in THEME_PRESETS else DEFAULT_THEME
+    apply_css(theme)
     win = PickerWindow()
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
